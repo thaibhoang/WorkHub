@@ -5,6 +5,7 @@ import { Link, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { NewTaskDialog } from '@/components/NewTaskDialog'
 import { PageHeader } from '@/components/PageHeader'
+import { AnswerForm, Conversation } from '@/components/questions'
 import { ScoreChip } from '@/components/scores'
 import { SessionSheet } from '@/components/SessionSheet'
 import { OUTCOME_TEXT, PrLink, SessionStatusBadge, TaskStatusBadge } from '@/components/status'
@@ -35,6 +36,7 @@ import {
   shortId,
   subtreeIds,
   taskTree,
+  type Answer,
   type AutopilotRun,
   type FactoryDef,
   type ScoreRow,
@@ -166,7 +168,7 @@ function PipelineStrip({ factory, detail }: { factory: FactoryDef; detail: TaskD
         const tone = isCurrent
           ? state.status === 'blocked'
             ? 'border-fail text-fail'
-            : state.status === 'awaiting_gate'
+            : state.status === 'awaiting_gate' || state.status === 'awaiting_input'
               ? 'border-warn text-warn'
               : 'border-info text-info'
           : r
@@ -253,6 +255,11 @@ function ActionPanel({ id, detail, factory }: { id: string; detail: TaskDetail; 
     (d) => setSentAt(d.version),
   )
   const resume = useCommand(id, (_version: number) => api.resume(id, stage || undefined, comment || undefined), setSentAt)
+  const answer = useCommand(
+    id,
+    (a: { answers: Answer[]; session: string; version: number }) => api.answer(id, a.answers, a.session),
+    (a) => setSentAt(a.version),
+  )
   const reset = () => setComment('')
   const [autopilot, setAutopilot] = useState(false)
   const start = useCommand(id, (subtree: boolean) => api.startTask(id, subtree, autopilot))
@@ -318,6 +325,31 @@ function ActionPanel({ id, detail, factory }: { id: string; detail: TaskDetail; 
               </div>
             </>
           )}
+        </CardContent>
+      </Card>
+    )
+  }
+
+  if (state.status === 'awaiting_input' && state.pending_questions) {
+    const pending = state.pending_questions
+    const askedVersion = [...detail.events].reverse().find((e) => e.type === 'AgentAsked')?.stream_version
+    const run = (detail.autopilot ?? []).find((r) => r.request_version === askedVersion)
+    return (
+      <Card className="border-warn/50">
+        <CardHeader>
+          <CardTitle>
+            Input needed: <span className="font-mono">{pending.stage}</span>
+          </CardTitle>
+          <CardDescription>The agent stopped to ask. It continues once every question is answered.</CardDescription>
+        </CardHeader>
+        <CardContent className="grid gap-4">
+          {state.autopilot ? <AutopilotNote run={run} what="questions" /> : null}
+          <AnswerForm
+            key={pending.session}
+            questions={pending.questions}
+            disabled={answer.isPending || sent}
+            onSubmit={(answers) => answer.mutate({ answers, session: pending.session, version: state.version })}
+          />
         </CardContent>
       </Card>
     )
@@ -426,12 +458,13 @@ function AutopilotBadge() {
 }
 
 /** What the autopilot is doing about the request the task waits on. */
-function AutopilotNote({ run, what }: { run: AutopilotRun | undefined; what: string }) {
+function AutopilotNote({ run, what }: { run: AutopilotRun | undefined; what: 'gate' | 'questions' }) {
+  const subject = what === 'gate' ? 'this gate' : 'these questions'
   if (run?.status === 'failed') {
     return (
       <p className="rounded-md border border-fail/40 p-2 text-sm">
         <Bot className="mr-1 inline size-4 text-fail" />
-        The autopilot could not decide this {what}: <span className="text-muted-foreground">{run.message}</span>. Decide
+        The autopilot could not decide {subject}: <span className="text-muted-foreground">{run.message}</span>. Decide
         it yourself below.
       </p>
     )
@@ -439,7 +472,7 @@ function AutopilotNote({ run, what }: { run: AutopilotRun | undefined; what: str
   return (
     <p className="rounded-md border border-info/40 p-2 text-sm text-muted-foreground">
       <Bot className="mr-1 inline size-4 text-info" />
-      {run?.status === 'running' ? 'The autopilot is deciding this' : 'Waiting for the autopilot to decide this'} {what}.
+      {run?.status === 'running' ? 'The autopilot is deciding' : 'Waiting for the autopilot to decide'} {subject}.
       You can still decide it yourself; whichever decision comes first counts.
     </p>
   )
@@ -742,6 +775,7 @@ function StageOutputs({ detail }: { detail: TaskDetail }) {
           {r.summary ? <Summary text={r.summary} /> : <p className="text-sm text-muted-foreground">No summary.</p>}
         </section>
       ))}
+      <Conversation stages={detail.conversation ?? []} />
     </div>
   )
 }
@@ -819,6 +853,12 @@ function describe(e: WhEvent): string {
       return `${p.stage}${p.feedback ? ' (rework)' : ''}`
     case 'StageExited':
       return `${p.stage} → ${p.outcome}`
+    case 'AgentAsked':
+      return `${p.stage}: ${p.questions.length} question${p.questions.length === 1 ? '' : 's'}`
+    case 'UserAnswered':
+      return `${p.stage} answered ${p.user === 'foreman:auto' ? 'automatically' : `by ${p.user}`}`
+    case 'StageResumed':
+      return p.stage
     case 'GateRequested':
       return `${p.gate} after ${p.stage}`
     case 'GateDecided':
@@ -838,6 +878,9 @@ function describe(e: WhEvent): string {
 
 const EVENT_TONE: Record<string, string> = {
   StageExited: 'text-foreground',
+  AgentAsked: 'text-warn',
+  UserAnswered: 'text-warn',
+  StageResumed: 'text-info',
   GateRequested: 'text-warn',
   GateDecided: 'text-warn',
   TaskBlocked: 'text-fail',

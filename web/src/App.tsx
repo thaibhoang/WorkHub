@@ -53,7 +53,7 @@ function Sidebar() {
   const { data: tasks } = useQuery({ queryKey: ['tasks'], queryFn: () => api.tasks() })
   const { data: proposals } = useQuery({ queryKey: ['proposals', 'inbox'], queryFn: () => api.proposals('inbox') })
   const inbox =
-    (tasks?.filter((t) => t.status === 'awaiting_gate' || t.status === 'blocked').length ?? 0) + (proposals?.length ?? 0)
+    (tasks?.filter((t) => t.status === 'awaiting_input' || t.status === 'awaiting_gate' || t.status === 'blocked').length ?? 0) + (proposals?.length ?? 0)
   const items = [
     { to: '/', label: 'Runs', icon: ListTodo, end: true },
     { to: '/inbox', label: 'Inbox', icon: InboxIcon, count: inbox },

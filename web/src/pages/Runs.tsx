@@ -15,6 +15,7 @@ const FILTERS = [
   { id: 'all', label: 'All' },
   { id: 'draft', label: 'Draft' },
   { id: 'active', label: 'Active' },
+  { id: 'awaiting_input', label: 'Needs input' },
   { id: 'awaiting_gate', label: 'Needs review' },
   { id: 'blocked', label: 'Blocked' },
   { id: 'shipped', label: 'PR open' },
