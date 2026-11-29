@@ -5,6 +5,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
+use wh_core::{AUTO_ANSWER_USER, task::AUTOPILOT_REVIEWER};
 
 /// A `tasks_view` row plus aggregates from `session_facts`.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -43,13 +44,20 @@ pub struct TaskSummary {
     pub parent_id: Option<Uuid>,
     /// Gates and questions are decided by the autopilot agent.
     pub autopilot: bool,
+    /// Total time spent waiting for answers that were given (not task work).
+    pub answer_wait_ms: i64,
+    /// When the pending question was asked (only while `awaiting_input`).
+    pub waiting_since: Option<DateTime<Utc>>,
 }
 
 const TASK_SUMMARY_SQL: &str = "SELECT t.task_id, t.title, t.source, t.factory, t.status, t.current_stage, \
      t.rework_loops, t.gate_rejections, t.blocked_reason, t.created_at, t.updated_at, t.completed_at, \
      COALESCE(s.sessions, 0) AS sessions, COALESCE(s.cost_usd, 0) AS cost_usd, \
      t.benchmark_run, t.benchmark_case, t.external_ref, t.pr_url, t.pr_number, t.pr_state, t.shipped_at, \
-     t.first_review_at, t.merged_at, t.pr_reviews, t.changes_requested, t.ci_failures, t.pr_rework_loops, t.parent_id, t.autopilot \
+     t.first_review_at, t.merged_at, t.pr_reviews, t.changes_requested, t.ci_failures, t.pr_rework_loops, t.parent_id, t.autopilot, \
+     (extract(epoch FROM wh_answer_wait(t.task_id, '-infinity', 'infinity')) * 1000)::int8 AS answer_wait_ms, \
+     CASE WHEN t.status = 'awaiting_input' THEN (SELECT q.asked_at FROM question_turns q \
+       WHERE q.task_id = t.task_id AND q.answered_at IS NULL ORDER BY q.asked_seq DESC LIMIT 1) END AS waiting_since \
      FROM tasks_view t LEFT JOIN ( \
        SELECT task_id, count(*) AS sessions, sum(cost_usd) AS cost_usd FROM session_facts GROUP BY task_id \
      ) s ON s.task_id = t.task_id";
@@ -173,7 +181,12 @@ pub struct Totals {
     pub sessions: i64,
     pub sessions_failed: i64,
     pub cost_usd: f64,
-    /// Median / p90 kickoff → completion over tasks completed in the window.
+    /// Question turns a human answered in the window (interventions).
+    pub human_answers: i64,
+    /// How long those turns waited for their answer.
+    pub answer_wait_p50_ms: Option<f64>,
+    pub answer_wait_p95_ms: Option<f64>,
+    /// Median / p90 kickoff → completion (answer waits excluded) over tasks completed in the window.
     pub cycle_p50_ms: Option<f64>,
     pub cycle_p90_ms: Option<f64>,
     /// Average rework loops per completed task.
@@ -193,7 +206,10 @@ pub async fn totals(pool: &PgPool, days: i32) -> anyhow::Result<Totals> {
          tv AS (SELECT * FROM tasks_view WHERE benchmark_run IS NULL), \
          t AS (SELECT * FROM tv, win WHERE created_at >= win.since OR updated_at >= win.since), \
          s AS (SELECT * FROM session_facts, win WHERE dispatched_at >= win.since AND benchmark_run IS NULL), \
-         r AS (SELECT * FROM score_results, win WHERE started_at >= win.since) \
+         r AS (SELECT * FROM score_results, win WHERE started_at >= win.since), \
+         qa AS (SELECT extract(epoch FROM q.answered_at - q.asked_at) * 1000 AS wait_ms \
+           FROM question_turns q JOIN tv ON tv.task_id = q.task_id, win \
+           WHERE q.answered_at >= win.since AND q.answered_by NOT IN ($2, $3)) \
          SELECT \
            (SELECT count(*) FROM tv, win WHERE created_at >= win.since) AS tasks_created, \
            (SELECT count(*) FROM t WHERE status = 'done' AND completed_at >= (SELECT since FROM win)) AS tasks_done, \
@@ -203,17 +219,22 @@ pub async fn totals(pool: &PgPool, days: i32) -> anyhow::Result<Totals> {
            (SELECT count(*) FROM s) AS sessions, \
            (SELECT count(*) FROM s WHERE status = 'failed') AS sessions_failed, \
            (SELECT COALESCE(sum(cost_usd), 0) FROM s) AS cost_usd, \
-           (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM completed_at - created_at) * 1000) \
+           (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM completed_at - created_at - wh_answer_wait(task_id, created_at, completed_at)) * 1000) \
               FROM t WHERE status = 'done' AND completed_at IS NOT NULL) AS cycle_p50_ms, \
-           (SELECT percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM completed_at - created_at) * 1000) \
+           (SELECT percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM completed_at - created_at - wh_answer_wait(task_id, created_at, completed_at)) * 1000) \
               FROM t WHERE status = 'done' AND completed_at IS NOT NULL) AS cycle_p90_ms, \
            (SELECT avg(rework_loops)::float8 FROM t WHERE status = 'done') AS avg_rework, \
            (SELECT COALESCE(sum(gate_rejections), 0)::int8 FROM t) AS gate_rejections, \
            (SELECT COALESCE(sum(cost_usd), 0) FROM r) AS scorer_cost_usd, \
            (SELECT count(*) FROM r WHERE status = 'scored') AS scores, \
-           (SELECT count(*) FROM r WHERE pass) AS scores_passed",
+           (SELECT count(*) FROM r WHERE pass) AS scores_passed, \
+           (SELECT count(*) FROM qa) AS human_answers, \
+           (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY wait_ms) FROM qa) AS answer_wait_p50_ms, \
+           (SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY wait_ms) FROM qa) AS answer_wait_p95_ms",
     )
     .bind(days)
+    .bind(AUTO_ANSWER_USER)
+    .bind(AUTOPILOT_REVIEWER)
     .fetch_one(pool)
     .await?)
 }
@@ -307,7 +328,7 @@ pub struct CycleTimes {
 
 pub async fn cycle_times(pool: &PgPool, days: i32) -> anyhow::Result<CycleTimes> {
     let ms = |a: &str, b: &str, p: f64| {
-        format!("percentile_cont({p}) WITHIN GROUP (ORDER BY extract(epoch FROM {b} - {a}) * 1000) FILTER (WHERE {a} IS NOT NULL AND {b} IS NOT NULL)")
+        format!("percentile_cont({p}) WITHIN GROUP (ORDER BY extract(epoch FROM {b} - {a} - wh_answer_wait(task_id, {a}, {b})) * 1000) FILTER (WHERE {a} IS NOT NULL AND {b} IS NOT NULL)")
     };
     let sql = format!(
         "SELECT count(*) AS shipped, count(*) FILTER (WHERE pr_state = 'merged') AS merged, \

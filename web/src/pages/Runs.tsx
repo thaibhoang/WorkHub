@@ -123,7 +123,8 @@ export function RunsTable({ rows, page: pageProp, onPage }: { rows: TaskSummary[
         <TableBody>
           {items.map(({ task: t, depth }) => {
             const active = t.status !== 'done' && t.status !== 'cancelled'
-            const end = new Date(t.completed_at ?? (active ? Date.now() : t.updated_at)).getTime()
+            // Answer waits are not work: the clock stops while a question is pending.
+            const end = new Date(t.waiting_since ?? t.completed_at ?? (active ? Date.now() : t.updated_at)).getTime()
             return (
               <TableRow key={t.task_id} className="cursor-pointer" onClick={() => navigate(`/runs/${t.task_id}`)}>
                 <TableCell className="max-w-0 w-full" style={depth ? { paddingLeft: `${0.5 + depth * 1.25}rem` } : undefined}>
@@ -151,7 +152,7 @@ export function RunsTable({ rows, page: pageProp, onPage }: { rows: TaskSummary[
                 </TableCell>
                 <TableCell className="hidden text-right tabular-nums sm:table-cell">{fmtUsd(t.cost_usd)}</TableCell>
                 <TableCell className="hidden text-right tabular-nums text-muted-foreground lg:table-cell">
-                  {(t.status === 'open' || t.status === 'draft') && t.sessions === 0 ? '–' : fmtMs(end - new Date(t.created_at).getTime())}
+                  {(t.status === 'open' || t.status === 'draft') && t.sessions === 0 ? '–' : fmtMs(end - new Date(t.created_at).getTime() - t.answer_wait_ms)}
                 </TableCell>
                 <TableCell className="text-right whitespace-nowrap text-muted-foreground">{fmtAgo(t.updated_at)}</TableCell>
               </TableRow>

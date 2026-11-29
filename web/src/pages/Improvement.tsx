@@ -130,6 +130,7 @@ function VersionsTable({ d }: { d: ImprovementResponse }) {
               </TableHead>
             ))}
             <TableHead className="hidden text-right lg:table-cell">p50</TableHead>
+            <TableHead className="text-right">Answers</TableHead>
             <TableHead className="text-right">First seen</TableHead>
           </TableRow>
         </TableHeader>
@@ -159,6 +160,14 @@ function VersionsTable({ d }: { d: ImprovementResponse }) {
                   </TableCell>
                 ))}
                 <TableCell className="hidden text-right tabular-nums lg:table-cell">{fmtMs(v.p50_duration_ms)}</TableCell>
+                <TableCell className="text-right tabular-nums">
+                  {v.human_answers}
+                  {v.human_answers ? (
+                    <div className="text-xs whitespace-nowrap text-muted-foreground">
+                      wait p50 {fmtMs(v.answer_wait_p50_ms)} · p95 {fmtMs(v.answer_wait_p95_ms)}
+                    </div>
+                  ) : null}
+                </TableCell>
                 <TableCell className="text-right text-xs whitespace-nowrap text-muted-foreground">{fmtAgo(v.first_at)}</TableCell>
               </TableRow>
             )

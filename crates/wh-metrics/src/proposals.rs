@@ -309,6 +309,10 @@ pub struct VersionStats {
     pub tool_error_rate: Option<f64>,
     pub scored: i64,
     pub score_pass_rate: Option<f64>,
+    /// Question turns asked by this version that a human answered.
+    pub human_answers: i64,
+    pub answer_wait_p50_ms: Option<f64>,
+    pub answer_wait_p95_ms: Option<f64>,
     pub first_at: DateTime<Utc>,
     pub last_at: DateTime<Utc>,
 }
@@ -324,7 +328,15 @@ pub async fn version_stats(pool: &PgPool, factory: Option<&str>) -> anyhow::Resu
          sc AS ( \
            SELECT s.factory_version, count(*) AS scored, count(*) FILTER (WHERE r.pass) AS passed \
            FROM score_results r JOIN s ON s.session_id = r.target_session \
-           WHERE r.status = 'scored' GROUP BY s.factory_version) \
+           WHERE r.status = 'scored' GROUP BY s.factory_version), \
+         qa AS ( \
+           SELECT q.factory_version, count(*) AS answers, \
+             percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM q.answered_at - q.asked_at) * 1000) AS p50, \
+             percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM q.answered_at - q.asked_at) * 1000) AS p95 \
+           FROM question_turns q JOIN tasks_view t ON t.task_id = q.task_id \
+           WHERE q.answered_at IS NOT NULL AND q.answered_by NOT IN ($2, $3) AND t.benchmark_run IS NULL \
+             AND ($1::text IS NULL OR t.factory = $1) \
+           GROUP BY q.factory_version) \
          SELECT s.factory_version, count(DISTINCT s.task_id) AS tasks, count(*) AS sessions, \
            count(*) FILTER (WHERE s.status = 'failed') AS failed, \
            count(*) FILTER (WHERE s.attempt > 1) AS retries, \
@@ -336,11 +348,16 @@ pub async fn version_stats(pool: &PgPool, factory: Option<&str>) -> anyhow::Resu
            sum(s.tool_errors)::float8 / NULLIF(sum(s.tool_calls), 0) AS tool_error_rate, \
            COALESCE(min(sc.scored), 0) AS scored, \
            min(sc.passed)::float8 / NULLIF(min(sc.scored), 0) AS score_pass_rate, \
+           COALESCE(min(qa.answers), 0) AS human_answers, \
+           min(qa.p50) AS answer_wait_p50_ms, min(qa.p95) AS answer_wait_p95_ms, \
            min(s.dispatched_at) AS first_at, max(s.dispatched_at) AS last_at \
          FROM s LEFT JOIN sc ON sc.factory_version = s.factory_version \
+           LEFT JOIN qa ON qa.factory_version = s.factory_version \
          GROUP BY s.factory_version ORDER BY first_at",
     )
     .bind(factory)
+    .bind(wh_core::AUTO_ANSWER_USER)
+    .bind(wh_core::task::AUTOPILOT_REVIEWER)
     .fetch_all(pool)
     .await?)
 }

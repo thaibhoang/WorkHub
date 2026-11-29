@@ -88,6 +88,10 @@ export interface TaskSummary {
   parent_id: string | null
   /** Gates and questions are decided by the autopilot agent. */
   autopilot: boolean
+  /** Total time spent waiting for answers that were given. */
+  answer_wait_ms: number
+  /** When the pending question was asked (only while `awaiting_input`). */
+  waiting_since: string | null
 }
 
 /** One gate decision / question set handled by the autopilot. */
@@ -350,6 +354,10 @@ export interface Dashboard {
     scorer_cost_usd: number
     scores: number
     scores_passed: number
+    /** Question turns a human answered, and how long they waited. */
+    human_answers: number
+    answer_wait_p50_ms: number | null
+    answer_wait_p95_ms: number | null
   }
   daily: {
     day: string
@@ -495,6 +503,9 @@ export interface VersionStats {
   tool_error_rate: number | null
   scored: number
   score_pass_rate: number | null
+  human_answers: number
+  answer_wait_p50_ms: number | null
+  answer_wait_p95_ms: number | null
   first_at: string
   last_at: string
 }

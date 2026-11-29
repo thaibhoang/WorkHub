@@ -5,6 +5,7 @@ pub mod assistant;
 pub mod benchmarks;
 pub mod proposals;
 pub mod queries;
+pub mod questions;
 pub mod scores;
 pub mod sessions;
 pub mod tasks;
@@ -33,7 +34,8 @@ pub async fn catch_up_all(store: &EventStore) -> anyhow::Result<Vec<(&'static st
         (scores::ScoreResultsProjection::NAME, sub.catch_up(&mut scores::ScoreResultsProjection::new(pool.clone())).await?),
         (proposals::ProposalsProjection::NAME, sub.catch_up(&mut proposals::ProposalsProjection::new(pool.clone())).await?),
         (benchmarks::BenchmarksProjection::NAME, sub.catch_up(&mut benchmarks::BenchmarksProjection::new(pool.clone())).await?),
-        (assistant::AssistantThreadsProjection::NAME, sub.catch_up(&mut assistant::AssistantThreadsProjection::new(pool)).await?),
+        (assistant::AssistantThreadsProjection::NAME, sub.catch_up(&mut assistant::AssistantThreadsProjection::new(pool.clone())).await?),
+        (questions::QuestionsProjection::NAME, sub.catch_up(&mut questions::QuestionsProjection::new(pool)).await?),
     ])
 }
 
@@ -46,6 +48,7 @@ pub async fn rebuild_all(store: &EventStore) -> anyhow::Result<Vec<(&'static str
         (scores::ScoreResultsProjection::NAME, rebuild(store, &mut scores::ScoreResultsProjection::new(pool.clone())).await?),
         (proposals::ProposalsProjection::NAME, rebuild(store, &mut proposals::ProposalsProjection::new(pool.clone())).await?),
         (benchmarks::BenchmarksProjection::NAME, rebuild(store, &mut benchmarks::BenchmarksProjection::new(pool.clone())).await?),
-        (assistant::AssistantThreadsProjection::NAME, rebuild(store, &mut assistant::AssistantThreadsProjection::new(pool)).await?),
+        (assistant::AssistantThreadsProjection::NAME, rebuild(store, &mut assistant::AssistantThreadsProjection::new(pool.clone())).await?),
+        (questions::QuestionsProjection::NAME, rebuild(store, &mut questions::QuestionsProjection::new(pool)).await?),
     ])
 }
