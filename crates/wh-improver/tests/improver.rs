@@ -245,6 +245,17 @@ async fn qa_turns_reach_the_observation(pool: PgPool) {
         assert!(report.contains(needle), "report lacks {needle:?}:\n{report}");
     }
     assert!(!report.contains("unanswered question"));
+
+    // The cap applies after human-first ordering: newer auto answers never push out
+    // an older human one.
+    for n in 0..12 {
+        ask(auto, &format!("extra question {n}")).await;
+        answer(auto, AUTO_ANSWER_USER, "x").await;
+    }
+    wh_metrics::catch_up_all(&store).await.unwrap();
+    let obs = svc.observe().await.unwrap();
+    assert_eq!(obs.qa.len(), 12);
+    assert_eq!((obs.qa[0].answered_by.as_str(), obs.qa[0].questions[0].text.as_str()), ("alice", "first question"));
 }
 
 fn proposal_reply(title: &str, evidence: &[SessionId]) -> String {

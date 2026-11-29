@@ -264,12 +264,14 @@ async fn inbox_lists_waiting_questions_and_gates(pool: PgPool) {
         task_ev(&store, task, stage_entered("impl")).await;
         task
     };
-    // Created in the opposite order of asking: the list follows the asking time.
-    let later = create("later", false).await;
+    // The task query returns newest-created first. Both lists are created so that this
+    // is the wrong order: only sorting by waiting time gives oldest-waiting first.
     let first = create("first", false).await;
+    let later = create("later", false).await;
     let bench = create("bench", true).await;
     let answered = create("answered", false).await;
     let gated = create("gated", false).await;
+    let gated_later = create("gated later", false).await;
     let yes = || TaskEvent::UserAnswered {
         stage: "impl".into(),
         answers: vec![Answer { option: None, text: Some("yes".into()) }],
@@ -281,7 +283,9 @@ async fn inbox_lists_waiting_questions_and_gates(pool: PgPool) {
     ask(&store, bench, "impl", vec![question("Bench?", &[])]).await;
     ask(&store, answered, "impl", vec![question("Done?", &[])]).await;
     task_ev(&store, answered, yes()).await;
-    task_ev(&store, gated, TaskEvent::GateRequested { gate: "review".into(), stage: "impl".into() }).await;
+    for task in [gated, gated_later] {
+        task_ev(&store, task, TaskEvent::GateRequested { gate: "review".into(), stage: "impl".into() }).await;
+    }
     wh_metrics::catch_up_all(&store).await.unwrap();
 
     let (st, inbox) = call(&app, "GET", "/api/inbox", None).await;
@@ -296,8 +300,8 @@ async fn inbox_lists_waiting_questions_and_gates(pool: PgPool) {
         json!({ "stage": "impl", "session": session, "questions": [{ "text": "Which?", "options": ["A", "B"] }] })
     );
     let gates = inbox["gates"].as_array().unwrap();
-    assert_eq!(gates.len(), 1);
-    assert_eq!(gates[0]["task_id"], gated.0.to_string());
+    let ids: Vec<_> = gates.iter().map(|g| g["task_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [gated.0.to_string(), gated_later.0.to_string()]);
 
     // Answered on the stream while the read model still says it waits.
     task_ev(&store, first, yes()).await;
