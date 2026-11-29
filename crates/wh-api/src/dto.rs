@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 use wh_core::{
-    EventMeta, RecordedEvent, TaskId,
-    task::{TaskState, TaskStatus},
+    AUTO_ANSWER_USER, Answer, EventMeta, Question, RecordedEvent, SessionId, TaskId,
+    task::{TaskEvent, TaskState, TaskStatus},
 };
 use wh_factory::Factory;
 use wh_metrics::{
@@ -67,6 +67,76 @@ pub struct TaskStateDto {
     pub parent: Option<TaskId>,
     /// Gates and questions are decided by the autopilot agent.
     pub autopilot: bool,
+    /// The questions to answer; set only while the task is `awaiting_input`.
+    pub pending_questions: Option<PendingQuestionsDto>,
+}
+
+/// Questions of a paused session (the resume handle stays server-side).
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingQuestionsDto {
+    pub stage: String,
+    pub session: SessionId,
+    pub questions: Vec<Question>,
+}
+
+/// Every question turn of one stage, across its reruns, oldest first.
+#[derive(Debug, Clone, Serialize)]
+pub struct StageConversationDto {
+    pub stage: String,
+    pub turns: Vec<TurnDto>,
+}
+
+/// One `AgentAsked` and its `UserAnswered` (all answer fields null if it never came).
+#[derive(Debug, Clone, Serialize)]
+pub struct TurnDto {
+    pub session: SessionId,
+    pub questions: Vec<Question>,
+    pub asked_at: DateTime<Utc>,
+    pub answers: Option<Vec<Answer>>,
+    pub answered_by: Option<String>,
+    pub answered_at: Option<DateTime<Utc>>,
+    /// Answered by the foreman itself (question limit, benchmark).
+    pub auto: bool,
+}
+
+impl StageConversationDto {
+    /// From a task stream: stages ordered by their first question.
+    pub fn from_events(events: &[RecordedEvent]) -> Vec<Self> {
+        let mut stages: Vec<Self> = Vec::new();
+        // (stage, turn) of the latest question still without an answer.
+        let mut open: Option<(usize, usize)> = None;
+        for e in events {
+            match e.decode::<TaskEvent>() {
+                Ok(TaskEvent::AgentAsked { stage, session, questions, .. }) => {
+                    let at = stages.iter().position(|s| s.stage == stage).unwrap_or_else(|| {
+                        stages.push(Self { stage, turns: Vec::new() });
+                        stages.len() - 1
+                    });
+                    open = Some((at, stages[at].turns.len()));
+                    stages[at].turns.push(TurnDto {
+                        session,
+                        questions,
+                        asked_at: e.meta.occurred_at,
+                        answers: None,
+                        answered_by: None,
+                        answered_at: None,
+                        auto: false,
+                    });
+                }
+                Ok(TaskEvent::UserAnswered { answers, user, .. }) => {
+                    if let Some((s, t)) = open.take() {
+                        let turn = &mut stages[s].turns[t];
+                        turn.auto = user == AUTO_ANSWER_USER;
+                        turn.answers = Some(answers);
+                        turn.answered_by = Some(user);
+                        turn.answered_at = Some(e.meta.occurred_at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        stages
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,6 +197,11 @@ impl From<&TaskState> for TaskStateDto {
             pr_rework_loops: s.pr_rework_loops,
             parent: s.parent,
             autopilot: s.autopilot,
+            pending_questions: s.pending_questions.as_ref().map(|p| PendingQuestionsDto {
+                stage: p.stage.clone(),
+                session: p.session,
+                questions: p.questions.clone(),
+            }),
             external_ref: s
                 .external_ref
                 .as_ref()
@@ -149,6 +224,8 @@ pub struct TaskDetail {
     pub scores: Vec<ScoreRow>,
     /// What the autopilot decided for this task (autopilot tasks only), oldest first.
     pub autopilot: Vec<AutopilotRunDto>,
+    /// Questions and answers per stage.
+    pub conversation: Vec<StageConversationDto>,
 }
 
 /// One gate decision / question set handled by the autopilot (`autopilot-<id>` stream).
@@ -452,6 +529,14 @@ pub struct MoveBody {
 pub struct GateBody {
     pub approved: bool,
     pub comment: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnswerBody {
+    /// Session whose questions are being answered (409 if they are no longer pending).
+    pub session: SessionId,
+    /// `answers[i]` answers `questions[i]`.
+    pub answers: Vec<Answer>,
 }
 
 #[derive(Debug, Deserialize)]

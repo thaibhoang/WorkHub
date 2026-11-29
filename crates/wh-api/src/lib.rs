@@ -69,6 +69,7 @@ pub fn api(state: AppState) -> Router {
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task))
         .route("/tasks/{id}/gate", post(decide_gate))
+        .route("/tasks/{id}/answer", post(answer_task))
         .route("/tasks/{id}/resume", post(resume_task))
         .route("/tasks/{id}/cancel", post(cancel_task))
         .route("/tasks/{id}/start", post(start_task))
@@ -284,6 +285,7 @@ async fn get_task(State(s): State<AppState>, Path(id): Path<String>) -> ApiResul
         state: TaskStateDto::from(&state),
         children: queries::children(s.pool(), task.0).await?,
         ancestors,
+        conversation: StageConversationDto::from_events(&events),
         events: events.iter().map(EventDto::from).collect(),
         sessions: queries::task_sessions(s.pool(), task.0).await?,
         scores: scores::scores(s.pool(), &scores::ScoreFilter { task: Some(task.0), ..Default::default() }, 500).await?,
@@ -310,6 +312,16 @@ async fn decide_gate(
     let task = parse_id(&id, "task")?;
     let gate = commands::decide_gate(&s.store, user.actor(), task, b.approved, b.comment).await?;
     Ok(ok(format!("gate '{gate}' {}", if b.approved { "approved" } else { "rejected" })))
+}
+
+async fn answer_task(
+    State(s): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    Json(b): Json<AnswerBody>,
+) -> ApiResult<Ok_> {
+    commands::answer(&s.store, user.actor(), parse_id(&id, "task")?, Some(b.session), b.answers).await?;
+    Ok(ok("answered"))
 }
 
 async fn resume_task(

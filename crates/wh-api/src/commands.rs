@@ -134,15 +134,17 @@ pub async fn answer(
     answers: Vec<Answer>,
 ) -> Result<()> {
     let state = load_task(store, task).await?;
+    // A caller naming the questions it saw gets a conflict once they are no longer
+    // pending (replaced, or already answered). `pending_questions` is only set while waiting.
+    if asked.is_some_and(|s| state.pending_questions.as_ref().is_none_or(|p| p.session != s)) {
+        return Err(CommandError::Conflict);
+    }
     let (TaskStatus::AwaitingInput { .. }, Some(pending)) = (&state.status, &state.pending_questions) else {
         return Err(CommandError::InvalidState(format!(
             "task is not waiting for an answer ({})",
             status_name(&state.status)
         )));
     };
-    if asked.is_some_and(|s| s != pending.session) {
-        return Err(CommandError::Conflict);
-    }
     let answers = wh_core::check_answers(&pending.questions, answers).map_err(CommandError::InvalidState)?;
     let ev = TaskEvent::UserAnswered { stage: pending.stage.clone(), answers, user: actor_name(&actor) };
     append(store, task, ExpectedVersion::Exact(state.version), actor, ev).await
