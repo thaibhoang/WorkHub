@@ -815,6 +815,7 @@ function describe(e: WhEvent): string {
     case 'TaskCreated':
       return p.factory ? `pipeline ${p.factory}` : 'manual task'
     case 'StageEntered':
+      if (p.continuation) return `${p.stage} (restarted: paused session lost)`
       return `${p.stage}${p.feedback ? ' (rework)' : ''}`
     case 'StageExited':
       return `${p.stage} → ${p.outcome}`

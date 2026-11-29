@@ -433,7 +433,7 @@ async fn conflict_while_the_task_is_not_shipped_is_not_recorded(pool: PgPool) {
     let svc = GithubService::new(store.clone(), env.factory.clone(), env.gh()).unwrap();
 
     let version = store.read_stream(&task.stream_id()).await.unwrap().last().unwrap().stream_version;
-    let entered = TaskEvent::StageEntered { stage: "implement".into(), feedback: None };
+    let entered = TaskEvent::StageEntered { stage: "implement".into(), feedback: None, continuation: false };
     let meta = EventMeta::new(task.0, Actor::Human { user: "tester".into() });
     store
         .append(&task.stream_id(), ExpectedVersion::Exact(version), vec![NewEvent::from_domain(&entered, meta).unwrap()])

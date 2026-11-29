@@ -314,7 +314,7 @@ mod tests {
         // A move landing before the foreman acted must not swallow the start.
         assert!(runs(decide(&state(vec![created(false), moved()]), &f)));
         assert!(runs(decide(&state(vec![created(true), TaskEvent::TaskActivated { autopilot: false }, moved()]), &f)));
-        let entered = TaskEvent::StageEntered { stage: "impl".into(), feedback: None };
+        let entered = TaskEvent::StageEntered { stage: "impl".into(), feedback: None, continuation: false };
         assert_eq!(decide(&state(vec![created(false), entered, moved()]), &f), None);
     }
 
@@ -334,14 +334,14 @@ mod tests {
 
     #[test]
     fn conflict_during_a_rework_is_ignored() {
-        let entered = TaskEvent::StageEntered { stage: "impl".into(), feedback: None };
+        let entered = TaskEvent::StageEntered { stage: "impl".into(), feedback: None, continuation: false };
         let s = state(vec![shipped("c1"), entered, conflicted()]);
         assert_eq!(decide(&s, &factory("{ conflict_gate: g }")), None);
     }
 
     #[test]
     fn conflict_respects_the_pr_rework_limit() {
-        let entered = TaskEvent::StageEntered { stage: "impl".into(), feedback: Some("x".into()) };
+        let entered = TaskEvent::StageEntered { stage: "impl".into(), feedback: Some("x".into()), continuation: false };
         let s = state(vec![shipped("c0"), entered, shipped("c1"), conflicted()]);
         blocks(decide(&s, &factory("{ conflict_gate: g }")), "impl");
         blocks(decide(&s, &factory("{}")), "impl");
@@ -389,7 +389,7 @@ mod tests {
         let f = factory("{ repo: a/b }");
         let asked =
             TaskEvent::AgentAsked { stage: "impl".into(), session: wh_core::SessionId::new(), questions: vec![], resume: None };
-        let mut events = vec![TaskEvent::StageEntered { stage: "impl".into(), feedback: None }, asked];
+        let mut events = vec![TaskEvent::StageEntered { stage: "impl".into(), feedback: None, continuation: false }, asked];
         assert_eq!(decide(&state(events.clone()), &f), None);
         events.push(conflicted());
         assert_eq!(decide(&state(events.clone()), &f), None);
@@ -400,7 +400,7 @@ mod tests {
         let f = factory("{ repo: a/b }");
         let stage = f.first_stage().id.clone();
         let mut events = vec![
-            TaskEvent::StageEntered { stage: stage.clone(), feedback: None },
+            TaskEvent::StageEntered { stage: stage.clone(), feedback: None, continuation: false },
             TaskEvent::AgentAsked { stage: stage.clone(), session: wh_core::SessionId::new(), questions: vec![], resume: None },
             TaskEvent::UserAnswered { stage: stage.clone(), answers: vec![], user: "u".into() },
         ];

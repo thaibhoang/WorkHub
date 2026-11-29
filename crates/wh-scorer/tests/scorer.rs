@@ -148,6 +148,7 @@ async fn run_stage(store: &EventStore, factory: &Factory, data: &Path, task: Tas
         verdict_required: false,
         task_expected_version: None,
         feedback: None,
+        continuation: false,
         factory_version: Some(factory.version.clone()),
         benchmark: None,
         sandbox: Default::default(),

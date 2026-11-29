@@ -182,7 +182,7 @@ async fn full_pipeline_with_gate_and_review_rework(pool: PgPool) {
     let state = load(&store, task).await;
     assert_eq!((state.status, state.rework_loops), (TaskStatus::Done, 1));
     match &events[9].decode::<TaskEvent>().unwrap() {
-        TaskEvent::StageEntered { stage, feedback } => {
+        TaskEvent::StageEntered { stage, feedback, .. } => {
             assert_eq!(stage, "implement");
             assert!(feedback.as_deref().unwrap().contains("missing tests"));
         }
@@ -296,7 +296,7 @@ async fn paused_task(store: &EventStore, home: wh_core::SessionId) -> TaskId {
     let created =
         TaskEvent::TaskCreated { title: "t".into(), body: None, source: TaskSource::Cli, factory: Some("test".into()), benchmark: None, external_ref: None, parent: None, draft: false, autopilot: false };
     append(store, task, created).await;
-    append(store, task, TaskEvent::StageEntered { stage: "spec".into(), feedback: None }).await;
+    append(store, task, TaskEvent::StageEntered { stage: "spec".into(), feedback: None, continuation: false }).await;
     let resume = wh_core::task::ResumeHandle {
         home_session: home,
         runtime_session_id: "rt".into(),
@@ -359,7 +359,7 @@ async fn interrupted_stage_is_blocked_on_startup_and_resumable(pool: PgPool) {
         TaskEvent::TaskCreated { title: "t".into(), body: None, source: TaskSource::Cli, factory: Some("test".into()), benchmark: None, external_ref: None, parent: None, draft: false, autopilot: false };
     append(&store, task, created).await;
     // Simulate a foreman that died right after dispatching: StageEntered + dangling session.
-    append(&store, task, TaskEvent::StageEntered { stage: "spec".into(), feedback: None }).await;
+    append(&store, task, TaskEvent::StageEntered { stage: "spec".into(), feedback: None, continuation: false }).await;
     let session = wh_core::SessionId::new();
     let dispatched = wh_core::session::SessionEvent::AgentDispatched {
         task_id: task,
