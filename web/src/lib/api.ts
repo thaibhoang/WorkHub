@@ -185,8 +185,36 @@ export interface TaskState {
   parent: string | null
   /** Gates and questions are decided by the autopilot agent. */
   autopilot: boolean
-  /** Questions an agent asked that wait for an answer. */
-  pending_questions: { stage: string; session: string; questions: { text: string; options: string[] }[] } | null
+  /** Questions an agent asked that wait for an answer; set only while `awaiting_input`. */
+  pending_questions: { stage: string; session: string; questions: Question[] } | null
+}
+
+export interface Question {
+  text: string
+  /** Suggested answers; empty = open question. */
+  options: string[]
+}
+
+export interface Answer {
+  option?: string | null
+  text?: string | null
+}
+
+/** One round of questions and its answer (answer fields null if it never came). */
+export interface Turn {
+  session: string
+  questions: Question[]
+  asked_at: string
+  answers: Answer[] | null
+  answered_by: string | null
+  answered_at: string | null
+  /** Answered by the foreman itself. */
+  auto: boolean
+}
+
+export interface StageConversation {
+  stage: string
+  turns: Turn[]
 }
 
 export interface TaskDetail {
@@ -201,6 +229,8 @@ export interface TaskDetail {
   scores: ScoreRow[]
   /** What the autopilot decided (autopilot tasks only), oldest first. Missing from older servers. */
   autopilot?: AutopilotRun[]
+  /** Questions and answers per stage. Missing from older servers. */
+  conversation?: StageConversation[]
 }
 
 /** One scorer run (LLM-as-judge grading one session); `score_results` row. */

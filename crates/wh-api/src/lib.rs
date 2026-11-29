@@ -293,6 +293,7 @@ async fn get_task(State(s): State<AppState>, Path(id): Path<String>) -> ApiResul
         state: TaskStateDto::from(&state),
         children: queries::children(s.pool(), task.0).await?,
         ancestors,
+        conversation: StageConversationDto::from_events(&events),
         events: events.iter().map(EventDto::from).collect(),
         sessions: queries::task_sessions(s.pool(), task.0).await?,
         scores: scores::scores(s.pool(), &scores::ScoreFilter { task: Some(task.0), ..Default::default() }, 500).await?,

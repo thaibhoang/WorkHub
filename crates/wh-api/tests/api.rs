@@ -120,6 +120,129 @@ async fn answer_to_several_questions_takes_one_value_each(pool: PgPool) {
     commands::answer(&store, user(), task, None, vec![option, text]).await.unwrap();
 }
 
+async fn ask(store: &EventStore, task: TaskId, stage: &str, questions: Vec<Question>) -> SessionId {
+    let session = SessionId::new();
+    task_ev(store, task, TaskEvent::AgentAsked { stage: stage.into(), session, questions, resume: None }).await;
+    session
+}
+
+/// Decoded as stored, so optional fields of `StageEntered` take their defaults.
+fn stage_entered(stage: &str) -> TaskEvent {
+    serde_json::from_value(json!({ "type": "StageEntered", "stage": stage })).unwrap()
+}
+
+fn question(text: &str, options: &[&str]) -> Question {
+    Question { text: text.into(), options: options.iter().map(|o| o.to_string()).collect() }
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn answer_endpoint_records_the_current_user_once(pool: PgPool) {
+    wh_api::auth::add_user(&pool, "thai", "correct horse battery").await.unwrap();
+    let (app, store) = auth_app(&pool);
+    let (_, headers, _) = raw(&app, login_req("thai", "correct horse battery", "1.1.1.1")).await;
+    let cookie = headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+    let post = |task: TaskId, body: Value| {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/tasks/{task}/answer"))
+            .header("content-type", "application/json")
+            .header("cookie", &cookie)
+            .header("origin", "https://wh.example.com")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let app = app.clone();
+        async move { raw(&app, req).await.0 }
+    };
+
+    let task = TaskId::new();
+    task_ev(&store, task, stage_entered("impl")).await;
+    let session = ask(&store, task, "impl", vec![question("Which?", &["A", "B"])]).await;
+    let len = async || store.read_stream(&task.stream_id()).await.unwrap().len();
+    let before = len().await;
+    let body = |session: SessionId, answers: Value| json!({ "session": session, "answers": answers });
+    let good = json!([{ "option": "B" }]);
+
+    assert_eq!(post(TaskId::new(), body(session, good.clone())).await, StatusCode::NOT_FOUND);
+    assert_eq!(post(task, body(SessionId::new(), good.clone())).await, StatusCode::CONFLICT);
+    for bad in [json!([]), json!([{ "option": "B" }, { "option": "A" }]), json!([{ "option": "C" }]), json!([{}])] {
+        assert_eq!(post(task, body(session, bad.clone())).await, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    assert_eq!(len().await, before,"nothing appended by refused answers");
+
+    assert_eq!(post(task, body(session, good.clone())).await, StatusCode::OK);
+    let events = store.read_stream(&task.stream_id()).await.unwrap();
+    assert_eq!(events.len(), before + 1);
+    let last = events.last().unwrap();
+    assert_eq!(serde_json::to_value(&last.meta.actor).unwrap(), json!({ "kind": "human", "user": "thai" }));
+    assert!(matches!(last.decode::<TaskEvent>().unwrap(), TaskEvent::UserAnswered { user, .. } if user == "thai"));
+    let state = commands::load_task(&store, task).await.unwrap();
+    assert_eq!(commands::status_name(&state.status), "running", "no longer awaiting_input");
+
+    assert_eq!(post(task, body(session, good.clone())).await, StatusCode::CONFLICT, "second identical request");
+    assert_eq!(len().await, before + 1);
+
+    // `session` is optional: without it the pending questions are answered, and a task
+    // that no longer waits is a 422 (there is no named session to be stale).
+    task_ev(&store, task, stage_entered("impl")).await;
+    ask(&store, task, "impl", vec![question("Again?", &["A", "B"])]).await;
+    assert_eq!(post(task, json!({ "answers": good })).await, StatusCode::OK, "no session");
+    assert_eq!(post(task, json!({ "answers": good })).await, StatusCode::UNPROCESSABLE_ENTITY, "not waiting");
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn conversation_is_grouped_by_stage(pool: PgPool) {
+    let (app, store) = app(&pool, None);
+    let task = TaskId::new();
+    let answered = |stage: &str, option: Option<&str>, text: Option<&str>, user: &str| TaskEvent::UserAnswered {
+        stage: stage.into(),
+        answers: vec![Answer { option: option.map(Into::into), text: text.map(Into::into) }],
+        user: user.into(),
+    };
+    let show = async || call(&app, "GET", &format!("/api/tasks/{task}"), None).await.1;
+
+    task_ev(&store, task, stage_entered("spec")).await;
+    let d = show().await;
+    assert_eq!(d["state"]["pending_questions"], Value::Null);
+    assert_eq!(d["conversation"], json!([]));
+
+    let first = ask(&store, task, "spec", vec![question("Which?", &["A", "B"])]).await;
+    let d = show().await;
+    assert_eq!(
+        d["state"]["pending_questions"],
+        json!({ "stage": "spec", "session": first, "questions": [{ "text": "Which?", "options": ["A", "B"] }] })
+    );
+    task_ev(&store, task, answered("spec", Some("A"), None, "thai")).await;
+    assert_eq!(show().await["state"]["pending_questions"], Value::Null, "answered");
+
+    task_ev(&store, task, stage_entered("impl")).await;
+    let second = ask(&store, task, "impl", vec![question("Name?", &[])]).await;
+    task_ev(&store, task, answered("impl", None, Some("decide"), wh_core::AUTO_ANSWER_USER)).await;
+    // A rerun of the first stage joins its group; this question is never answered.
+    task_ev(&store, task, stage_entered("spec")).await;
+    let third = ask(&store, task, "spec", vec![question("Sure?", &[])]).await;
+    task_ev(&store, task, TaskEvent::TaskCancelled { reason: "no".into() }).await;
+
+    let d = show().await;
+    assert_eq!(d["state"]["pending_questions"], Value::Null, "cancelled");
+    let c = &d["conversation"];
+    assert_eq!(c.as_array().unwrap().len(), 2);
+    assert_eq!((c[0]["stage"].as_str(), c[1]["stage"].as_str()), (Some("spec"), Some("impl")));
+    let spec = c[0]["turns"].as_array().unwrap();
+    assert_eq!(spec.len(), 2);
+    assert_eq!(spec[0]["session"], json!(first));
+    assert_eq!(spec[0]["questions"][0]["options"], json!(["A", "B"]));
+    assert_eq!(spec[0]["answers"], json!([{ "option": "A", "text": null }]));
+    assert_eq!((spec[0]["answered_by"].as_str(), spec[0]["auto"].as_bool()), (Some("thai"), Some(false)));
+    assert!(spec[0]["asked_at"].is_string() && spec[0]["answered_at"].is_string());
+    assert_eq!(spec[1]["session"], json!(third));
+    for field in ["answers", "answered_by", "answered_at"] {
+        assert_eq!(spec[1][field], Value::Null, "{field}");
+    }
+    let auto = &c[1]["turns"][0];
+    assert_eq!((&auto["session"], auto["auto"].as_bool()), (&json!(second), Some(true)));
+    assert_eq!(auto["answers"][0]["text"], "decide");
+}
+
 #[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
 async fn create_list_and_show_task(pool: PgPool) {
     let (app, _) = app(&pool, Some(factory()));
