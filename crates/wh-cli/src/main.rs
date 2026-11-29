@@ -934,13 +934,13 @@ async fn main() -> Result<()> {
         Cmd::Versions { factory } => {
             wh_metrics::catch_up_all(&store).await?;
             println!(
-                "{:<12}  {:>5}  {:>8}  {:>6}  {:>7}  {:>7}  {:>8}  {:>8}  {:>9}  {:>11}  first seen",
-                "version", "tasks", "sessions", "fail%", "reject%", "retries", "avg$", "p50", "tool err%", "scorer pass"
+                "{:<12}  {:>5}  {:>8}  {:>6}  {:>7}  {:>7}  {:>8}  {:>8}  {:>9}  {:>11}  {:>7}  first seen",
+                "version", "tasks", "sessions", "fail%", "reject%", "retries", "avg$", "p50", "tool err%", "scorer pass", "answers"
             );
             let pct = |x: Option<f64>| x.map(|v| format!("{:.0}%", v * 100.0)).unwrap_or_else(|| "-".into());
             for v in proposals::version_stats(&pool, factory.as_deref()).await? {
                 println!(
-                    "{:<12}  {:>5}  {:>8}  {:>6}  {:>7}  {:>7}  {:>8.4}  {:>8}  {:>9}  {:>11}  {}",
+                    "{:<12}  {:>5}  {:>8}  {:>6}  {:>7}  {:>7}  {:>8.4}  {:>8}  {:>9}  {:>11}  {:>7}  {}",
                     v.factory_version,
                     v.tasks,
                     v.sessions,
@@ -951,6 +951,7 @@ async fn main() -> Result<()> {
                     v.p50_duration_ms.map(fmt_ms).unwrap_or_else(|| "-".into()),
                     pct(v.tool_error_rate),
                     if v.scored > 0 { format!("{} n={}", pct(v.score_pass_rate), v.scored) } else { "-".into() },
+                    v.human_answers,
                     v.first_at.format("%Y-%m-%d %H:%M"),
                 );
             }
@@ -1445,22 +1446,24 @@ fn truncate(s: &str, max: usize) -> String {
 async fn run_projections(store: &EventStore) -> Result<()> {
     let pool = store.pool().clone();
     let sub = || Subscription::new(store.clone());
-    let (sa, sb, sc, sd, se, sf) = (sub(), sub(), sub(), sub(), sub(), sub());
+    let (sa, sb, sc, sd, se, sf, sg) = (sub(), sub(), sub(), sub(), sub(), sub(), sub());
     let mut tasks = TasksProjection::new(pool.clone());
     let mut sessions = SessionFactsProjection::new(pool.clone());
     let mut scores = ScoreResultsProjection::new(pool.clone());
     let mut proposals = ProposalsProjection::new(pool.clone());
     let mut benchmarks = BenchmarksProjection::new(pool.clone());
-    let mut threads = wh_metrics::assistant::AssistantThreadsProjection::new(pool);
-    let (a, b, c, d, e, f) = tokio::join!(
+    let mut threads = wh_metrics::assistant::AssistantThreadsProjection::new(pool.clone());
+    let mut questions = wh_metrics::questions::QuestionsProjection::new(pool);
+    let (a, b, c, d, e, f, g) = tokio::join!(
         sa.run(&mut tasks, ctrl_c()),
         sb.run(&mut sessions, ctrl_c()),
         sc.run(&mut scores, ctrl_c()),
         sd.run(&mut proposals, ctrl_c()),
         se.run(&mut benchmarks, ctrl_c()),
-        sf.run(&mut threads, ctrl_c())
+        sf.run(&mut threads, ctrl_c()),
+        sg.run(&mut questions, ctrl_c())
     );
-    a.and(b).and(c).and(d).and(e).and(f)
+    a.and(b).and(c).and(d).and(e).and(f).and(g)
 }
 
 /// `wh task answer` arguments → one `Answer` per pending question. Pure.

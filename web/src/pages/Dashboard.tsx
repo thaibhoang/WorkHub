@@ -183,6 +183,11 @@ function Kpis({ d }: { d: DashboardData }) {
       tone: t.scores && t.scores_passed / t.scores < 0.7 ? 'text-warn' : undefined,
     },
     {
+      label: 'Human answers',
+      value: String(t.human_answers),
+      hint: `wait p50 ${fmtMs(t.answer_wait_p50_ms)} · p95 ${fmtMs(t.answer_wait_p95_ms)}`,
+    },
+    {
       label: 'Needs a human',
       value: String(t.awaiting_gate + t.tasks_blocked),
       hint: `${t.awaiting_gate} at a gate · ${t.tasks_blocked} blocked`,
@@ -190,7 +195,7 @@ function Kpis({ d }: { d: DashboardData }) {
     },
   ]
   return (
-    <div className="grid grid-cols-2 gap-3 md:grid-cols-4 2xl:grid-cols-7">
+    <div className="grid grid-cols-2 gap-3 md:grid-cols-4 2xl:grid-cols-8">
       {tiles.map((k) => (
         <Card key={k.label} className="gap-1 py-4">
           <CardContent className="px-4">
