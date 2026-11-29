@@ -249,6 +249,7 @@ async fn paused_stage_keeps_its_directories_until_it_is_over(pool: PgPool) {
             runtime_session_id: "rt".into(),
             branch: "work".into(),
             conflicts: vec![],
+            cost_total_usd: 0.0,
         }),
     };
     let dirs = |s: SessionId| [data.join("worktrees").join(s.to_string()), data.join("sandbox-home").join(s.to_string())];

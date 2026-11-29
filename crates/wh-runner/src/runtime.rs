@@ -80,6 +80,9 @@ pub enum OutcomeStatus {
 pub struct Outcome {
     pub status: OutcomeStatus,
     pub usage: TokenUsage,
+    /// A runtime reports the conversation's total so far (what `claude` does on
+    /// `--resume`); the runner turns it into this turn's cost before recording it.
+    /// `num_turns` and `usage` are per run.
     pub cost_usd: f64,
     pub num_turns: u32,
     pub duration_ms: u64,

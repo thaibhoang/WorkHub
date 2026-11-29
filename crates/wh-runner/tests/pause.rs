@@ -377,3 +377,27 @@ async fn docker_resume_uses_a_new_container_over_the_first_home(pool: PgPool) {
     assert_ne!(containers[0].name, containers[1].name);
     assert_ne!(containers[1].name, containers[2].name);
 }
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn resume_records_the_cost_of_each_turn_alone(pool: PgPool) {
+    // The runtime reports cumulative totals.
+    let total = |text: &str, cost_usd| Outcome { cost_usd, ..says(text) };
+    let env = env(pool, [total(ASK, 0.25), total(ASK, 0.375), total("done", 0.875)]);
+    let task = TaskId::new();
+    let first = env.pause(env.spec(task)).await;
+    assert_eq!(first.cost_total_usd, 0.25);
+
+    let report = env.resume(env.spec(task), &first, "A").await;
+    assert_eq!(report.total_cost_usd(), 0.125);
+    let again = report.paused.expect("asks again");
+    assert_eq!(again.cost_total_usd, 0.375);
+
+    let report = env.resume(env.spec(task), &again, "B").await;
+    assert_eq!(report.total_cost_usd(), 0.5);
+    let events = env.store.read_stream(&report.last().session_id.stream_id()).await.unwrap();
+    let recorded = events.iter().find_map(|e| match e.decode::<SessionEvent>().unwrap() {
+        SessionEvent::AgentUsageReported { cost_usd, .. } => Some(cost_usd),
+        _ => None,
+    });
+    assert_eq!(recorded, Some(0.5));
+}

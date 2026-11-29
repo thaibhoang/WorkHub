@@ -388,7 +388,7 @@ pub struct PendingQuestions {
 }
 
 /// What resuming a paused session needs besides the answers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResumeHandle {
     /// First session of the conversation: owns the worktree and sandbox home.
     pub home_session: SessionId,
@@ -397,10 +397,14 @@ pub struct ResumeHandle {
     pub branch: String,
     /// Paths of the merge the stage is resolving (empty = no merge).
     pub conflicts: Vec<String>,
+    /// The conversation's cumulative cost after the asking turn. The runtime reports
+    /// totals, so this is subtracted from the resumed turn's cost.
+    #[serde(default)]
+    pub cost_total_usd: f64,
 }
 
 /// A stage that stopped to ask and has not exited yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Pause {
     pub stage: String,
     /// Session that asked last.
@@ -854,6 +858,7 @@ mod tests {
                 runtime_session_id: "r1".into(),
                 branch: "wh/task/x".into(),
                 conflicts: vec!["a.rs".into()],
+                cost_total_usd: 0.5,
             }),
         }
     }
@@ -900,6 +905,16 @@ mod tests {
     fn question_event_without_resume_data_decodes() {
         let v = serde_json::json!({"type": "AgentAsked", "stage": "impl", "session": SessionId::new(), "questions": []});
         assert!(matches!(serde_json::from_value(v).unwrap(), TaskEvent::AgentAsked { resume: None, .. }));
+    }
+
+    #[test]
+    fn resume_handle_without_a_cost_total_decodes_to_zero() {
+        let mut v = serde_json::to_value(asked()).unwrap();
+        v["resume"].as_object_mut().unwrap().remove("cost_total_usd");
+        let TaskEvent::AgentAsked { resume: Some(handle), .. } = serde_json::from_value(v).unwrap() else {
+            panic!("not AgentAsked with a handle");
+        };
+        assert_eq!(handle.cost_total_usd, 0.0);
     }
 
     #[test]

@@ -20,6 +20,9 @@ use wh_factory::Factory;
 use wh_foreman::{Dispatch, Foreman};
 use wh_runner::{AgentRequest, AgentRuntime, Outcome, OutcomeStatus, Runner, RunnerConfig, SessionMode, Signal};
 
+/// What one fake turn really costs.
+const TURN_COST: f64 = 0.01;
+
 /// Asks on the first `asks` implement turns, then finishes.
 #[derive(Clone)]
 struct Fake {
@@ -30,11 +33,15 @@ struct Fake {
     cancel: Arc<Mutex<Option<(EventStore, TaskId)>>>,
     /// Every resume reports that the conversation is gone.
     lose_resumes: bool,
+    /// Turns of the current implement conversation: like `claude`, a resumed turn
+    /// reports the conversation's cumulative cost.
+    conversation: Arc<Mutex<u32>>,
 }
 
 impl Fake {
     fn new(asks: usize) -> Self {
-        Self { asks, turns: Default::default(), cancel: Default::default(), lose_resumes: false }
+        let (turns, cancel, conversation) = Default::default();
+        Self { asks, turns, cancel, lose_resumes: false, conversation }
     }
 
     fn turns(&self) -> Vec<(String, bool)> {
@@ -57,6 +64,7 @@ impl AgentRuntime for Fake {
             let class = wh_core::FailureClass::SessionLost;
             return Outcome::failed(class, "no conversation found", false, std::time::Duration::ZERO);
         }
+        let mut cost_usd = TURN_COST;
         // The autopilot's own turn (no tools): it answers the pending question.
         let summary = if req.tools.as_ref().is_some_and(Vec::is_empty) {
             r#"{"answers": [{"option": "B"}], "rationale": "simpler"}"#
@@ -67,6 +75,11 @@ impl AgentRuntime for Fake {
                 turns.len()
             };
             std::fs::write(req.workdir.join("impl.txt"), format!("turn {n}\n")).unwrap();
+            {
+                let mut conversation = self.conversation.lock().unwrap();
+                *conversation = if resumed { *conversation + 1 } else { 1 };
+                cost_usd = TURN_COST * f64::from(*conversation);
+            }
             let cancel = self.cancel.lock().unwrap().take();
             if let Some((store, task)) = cancel {
                 append(&store, task, TaskEvent::TaskCancelled { reason: "stop".into() }).await;
@@ -78,7 +91,7 @@ impl AgentRuntime for Fake {
         Outcome {
             status: OutcomeStatus::Succeeded,
             usage: TokenUsage::default(),
-            cost_usd: 0.01,
+            cost_usd,
             num_turns: 1,
             duration_ms: 10,
             summary: Some(summary.into()),
@@ -269,12 +282,45 @@ async fn question_of_a_cancelled_task_is_dropped(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
-async fn pause_is_off_by_default(pool: PgPool) {
+async fn pause_is_on_by_default(pool: PgPool) {
     let env = Env::new(pool, 1);
     let mut foreman = Foreman::new(env.store.clone(), env.factory(), env.runner(), Dispatch::Inline);
     let task = env.task(None).await;
+    let state = foreman.drive(task).await.unwrap();
+    assert!(waiting(&state), "{:?}", state.status);
+    assert_eq!(env.count(task, "AgentAsked").await, 1);
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn cost_of_a_resumed_stage_is_counted_once(pool: PgPool) {
+    let env = Env::new(pool.clone(), 2);
+    // Both questions are answered by a user.
+    let path = env.dir.path().join("factory/factory.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, yaml.replace("max_questions: 1", "max_questions: 2")).unwrap();
+    let mut foreman = env.foreman();
+    let task = env.task(None).await;
+    foreman.drive(task).await.unwrap();
+    env.answer(task).await.unwrap();
+    foreman.drive(task).await.unwrap();
+    env.answer(task).await.unwrap();
     assert_eq!(foreman.drive(task).await.unwrap().status, TaskStatus::Done);
-    assert_eq!(env.count(task, "AgentAsked").await, 0);
+    assert_eq!(env.count(task, "StageResumed").await, 2);
+
+    let mut projection = wh_metrics::sessions::SessionFactsProjection::new(pool.clone());
+    wh_eventstore::Subscription::new(env.store.clone()).catch_up(&mut projection).await.unwrap();
+    let costs: Vec<(String, i64, f64)> = sqlx::query_as(
+        "SELECT stage, count(*), sum(cost_usd)::float8 FROM session_facts GROUP BY stage ORDER BY stage",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    // Three implement turns (reported as 1x, 2x, 3x) and one review turn.
+    assert_eq!(costs.len(), 2, "{costs:?}");
+    for ((stage, sessions, cost), (name, turns)) in costs.iter().zip([("implement", 3), ("review", 1)]) {
+        assert_eq!((stage.as_str(), *sessions), (name, turns));
+        assert!((cost - TURN_COST * turns as f64).abs() < 1e-9, "{stage}: {cost}");
+    }
 }
 
 #[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
