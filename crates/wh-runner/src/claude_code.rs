@@ -83,8 +83,16 @@ impl ClaudeCode {
             }
             None => {}
         }
+        if let Some(p) = &req.mcp_config {
+            a.push("--mcp-config".into());
+            a.push(p.clone().into_os_string());
+        }
+        if let Some(s) = &req.append_system_prompt {
+            a.push("--append-system-prompt".into());
+            a.push(s.into());
+        }
         if !req.with_user_mcp {
-            push("--strict-mcp-config");
+            a.push("--strict-mcp-config".into());
         }
         a
     }
@@ -294,6 +302,7 @@ impl StreamParser {
                 model: v["model"].as_str().map(str::to_owned),
             }),
             Some("assistant") => {
+                out.push(Signal::Message(v.clone()));
                 for block in content_blocks(&v, "tool_use") {
                     if let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) {
                         self.pending_tools.insert(id.to_owned(), (name.to_owned(), Instant::now()));
@@ -301,6 +310,7 @@ impl StreamParser {
                 }
             }
             Some("user") => {
+                out.push(Signal::Message(v.clone()));
                 for block in content_blocks(&v, "tool_result") {
                     let Some(id) = block["tool_use_id"].as_str() else { continue };
                     if let Some((tool, at)) = self.pending_tools.remove(id) {
@@ -399,6 +409,8 @@ mod tests {
             container: None,
             env: BTreeMap::from([("CARGO_TARGET_DIR".to_string(), "/cache/target".to_string())]),
             session: SessionMode::Ephemeral,
+            mcp_config: None,
+            append_system_prompt: None,
         };
         let cc = ClaudeCode::new("claude");
         let has_env = |cmd: &Command| {
@@ -446,6 +458,8 @@ mod tests {
             container: None,
             env: BTreeMap::new(),
             session: SessionMode::Ephemeral,
+            mcp_config: None,
+            append_system_prompt: None,
         };
         let cc = ClaudeCode::new("claude");
         // `Some(None)` = removed from the inherited environment, `None` = inherited as is.
@@ -487,12 +501,17 @@ mod tests {
         });
         let tools: Vec<(String, bool)> = signals[1..]
             .iter()
-            .map(|s| match s {
-                Signal::ToolCalled { tool, ok, .. } => (tool.clone(), *ok),
+            .filter_map(|s| match s {
+                Signal::ToolCalled { tool, ok, .. } => Some((tool.clone(), *ok)),
+                Signal::Message(m) => {
+                    assert!(matches!(m["type"].as_str(), Some("assistant" | "user")), "{m}");
+                    None
+                }
                 other => panic!("unexpected {other:?}"),
             })
             .collect();
         assert_eq!(tools, vec![("Bash".into(), true), ("Write".into(), false)]);
+        assert!(signals.iter().any(|s| matches!(s, Signal::Message(_))), "conversation messages are passed on");
 
         let o = p.outcome().unwrap();
         assert_eq!(o.status, OutcomeStatus::Succeeded);
@@ -567,6 +586,8 @@ mod tests {
                 container: None,
                 env: BTreeMap::new(),
                 session,
+                mcp_config: None,
+                append_system_prompt: None,
             };
             ClaudeCode::args(&req).iter().map(|a| a.to_string_lossy().into_owned()).collect()
         };
@@ -583,5 +604,32 @@ mod tests {
         assert!(!resume.iter().any(|a| a == EPHEMERAL));
         let others: Vec<_> = resume.iter().filter(|a| *a != "--resume" && *a != "abc").collect();
         assert_eq!(others, persist.iter().collect::<Vec<_>>(), "other flags are unchanged");
+    }
+
+    #[test]
+    fn mcp_config_and_system_prompt_are_passed() {
+        let req = AgentRequest {
+            prompt: "p".into(),
+            workdir: "/w".into(),
+            transcript_path: "/t".into(),
+            model: None,
+            budget_usd: None,
+            permission_mode: None,
+            allowed_tools: vec!["mcp__workhub".into()],
+            with_user_mcp: false,
+            timeout: Duration::from_secs(1),
+            tools: Some(vec![]),
+            container: None,
+            env: BTreeMap::new(),
+            session: SessionMode::Persist,
+            mcp_config: Some("/d/mcp.json".into()),
+            append_system_prompt: Some("Be the assistant.".into()),
+        };
+        let a: Vec<String> = ClaudeCode::args(&req).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(a.windows(2).any(|w| w == ["--mcp-config", "/d/mcp.json"]), "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["--append-system-prompt", "Be the assistant."]), "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["--allowed-tools", "mcp__workhub"]), "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["--tools", ""]), "{a:?}");
+        assert!(a.iter().any(|x| x == "--strict-mcp-config"));
     }
 }

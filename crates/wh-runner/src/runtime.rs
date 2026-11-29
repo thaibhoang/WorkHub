@@ -40,6 +40,11 @@ pub struct AgentRequest {
     /// also passed in by name (values never appear on the docker command line).
     pub env: BTreeMap<String, String>,
     pub session: SessionMode,
+    /// MCP servers for this session (`--mcp-config`); with `--strict-mcp-config` they
+    /// are the only ones loaded.
+    pub mcp_config: Option<PathBuf>,
+    /// Appended to the runtime's system prompt.
+    pub append_system_prompt: Option<String>,
 }
 
 /// Live progress reported while the session runs.
@@ -54,6 +59,9 @@ pub enum Signal {
         ok: bool,
         duration_ms: u64,
     },
+    /// A raw `assistant` or `user` message of the conversation (text, tool calls and
+    /// their results), for consumers that show the conversation as it happens.
+    Message(serde_json::Value),
 }
 
 #[derive(Debug, Clone, PartialEq)]

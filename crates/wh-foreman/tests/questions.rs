@@ -181,7 +181,7 @@ agents:
 
     async fn answer(&self, task: TaskId) -> Result<(), wh_api::commands::CommandError> {
         let answer = Answer { option: Some("A".into()), text: None };
-        let actor = Actor::Human { user: "tester".into() };
+        let actor = Actor::human("tester");
         wh_api::commands::answer(&self.store, actor, task, None, vec![answer]).await
     }
 
@@ -200,7 +200,7 @@ agents:
 }
 
 async fn append(store: &EventStore, task: TaskId, ev: TaskEvent) {
-    let meta = EventMeta::new(task.0, Actor::Human { user: "tester".into() });
+    let meta = EventMeta::new(task.0, Actor::human("tester"));
     let events = vec![NewEvent::from_domain(&ev, meta).unwrap()];
     store.append(&task.stream_id(), ExpectedVersion::Any, events).await.unwrap();
 }

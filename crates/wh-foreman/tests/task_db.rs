@@ -195,7 +195,7 @@ async fn a_resumed_turn_gets_the_task_database(pool: PgPool) {
     let t = task(&store, None).await;
     let paused = foreman.drive(t).await.unwrap();
     let answer = Answer { option: Some("A".into()), text: None };
-    let actor = Actor::Human { user: "tester".into() };
+    let actor = Actor::human("tester");
     wh_api::commands::answer(&store, actor, t, None, vec![answer]).await.unwrap();
     let state = foreman.drive(t).await.unwrap();
     drop_database(&pool, &task_db::db_name(t)).await;

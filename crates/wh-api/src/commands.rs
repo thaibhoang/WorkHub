@@ -292,7 +292,7 @@ pub fn status_name(s: &TaskStatus) -> &'static str {
 
 fn actor_name(a: &Actor) -> String {
     match a {
-        Actor::Human { user } => user.clone(),
+        Actor::Human { user, .. } => user.clone(),
         Actor::Agent { session } => format!("agent:{session}"),
         Actor::System { component } => component.clone(),
     }
@@ -300,5 +300,5 @@ fn actor_name(a: &Actor) -> String {
 
 /// The local OS user (WorkHub is local-only; there is no login).
 pub fn local_user() -> Actor {
-    Actor::Human { user: std::env::var("USER").unwrap_or_else(|_| "unknown".into()) }
+    Actor::human(std::env::var("USER").unwrap_or_else(|_| "unknown".into()))
 }

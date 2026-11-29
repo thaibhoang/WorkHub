@@ -52,7 +52,7 @@ Map với "The Factories Stack" của Warp Factories (sản phẩm tham khảo):
 | 03 Inference | Model routing theo agent/stage trong factory config |
 | 04 Improvement | Metrics projections, Scorers, Benchmarks, Self-improvement — `wh-metrics`, `wh-scorer`, `wh-improver` |
 | 05 Orchestration | Foreman (triage/spec/impl/review/verify), automations (trigger/cron), human gates — `wh-foreman` |
-| 06 Access | Web UI, API, CLI, GitHub (sau: Slack, Linear/Jira, MCP server) — `wh-api` |
+| 06 Access | Web UI, API, CLI, GitHub, MCP server + trợ lý chat (sau: Slack, Linear/Jira) — `wh-api`, `wh-mcp`, `wh-assistant` |
 
 ---
 
@@ -256,6 +256,15 @@ Tập task cố định (có check chấm tự động) để chạy lại với
 - Chưa có: read model / tổng cost autopilot trên Dashboard, bật/tắt autopilot giữa chừng, chạy lại sau khi fail (người tự duyệt).
 
 ---
+
+### 5.10 MCP server + trợ lý chat (`wh-mcp`, `wh-assistant`)
+
+Mục tiêu: mọi thao tác người dùng làm với WorkHub (tạo/chạy task, duyệt gate, trả lời câu hỏi, tổng hợp tình hình, proposal, benchmark) đều làm được bằng cách chat với một agent.
+
+- **`wh mcp`** (stdio, crate `wh-mcp`, SDK `rmcp`): mỗi tool là một lớp mỏng gọi router API **trong tiến trình**, nên validate, event và shape giống hệt API. Router chạy với `AuthConfig::acting_as(user, via)` → event ghi `Actor::Human { user, via }` (`via` = `mcp` hoặc `assistant:<thread>`; vẫn tính là human intervention vì người dùng ra lệnh). Kết quả được cắt gọn cho vừa context. Id nhận tiền tố 8 ký tự. Muốn thêm thao tác: thêm route API trước, rồi thêm tool.
+- **Xác nhận hai bước**: tool nặng (cancel, resume, duyệt/apply proposal, chạy benchmark) gọi lần đầu chỉ trả `needs_confirmation` + `action` + `confirm_token`; token là MAC (sha256, secret của server) trên tool + tham số chuẩn hoá + trạng thái hiện tại của đối tượng, hết hạn 10 phút. Model không đoán được token, đổi tham số hay đối tượng đã đổi thì token vô hiệu.
+- **Trợ lý** (`wh-assistant`, chạy trong `wh serve`, tắt bằng `--no-assistant`): luồng `assistant-<thread>`. API append `UserMessaged` + `TurnStarted` cùng lúc ở `Exact(version)` → mỗi thread chỉ một lượt. `AssistantService` (consumer `assistant`) chạy Claude Code không có tool built-in (`--tools ""`), chỉ MCP `workhub` (`--mcp-config` file 0600 tạm thời chứa `DATABASE_URL` cho riêng `wh mcp`, agent không nhận credential), `--resume` session của thread để giữ hội thoại; mất session thì chạy lại với lịch sử dựng từ event. Text, tool call, tool result được append ngay (`AssistantReplied`, `ToolCalled`, `ToolReturned{confirm}`) → UI theo dõi qua SSE sẵn có (`?task=<thread>`), rồi `TurnCompleted`/`TurnFailed`. `TurnStopRequested` → abort (kill process) → `TurnStopped`. Khởi động: `recover()` fail các lượt còn treo. Cùng một secret cho mọi lượt nên token từ lượt trước dùng được ở lượt sau. Chi phí trợ lý nằm trong luồng riêng, không lẫn vào metrics pipeline. Read model `assistant_threads`. Mỗi thread thuộc về người tạo (người khác nhận 404).
+- **UI** (`web/src/pages/Assistant.tsx`, route `/assistant[/:id]`): cột trái danh sách thread, bên phải hội thoại dựng từ event của thread (markdown, tool call là card thu gọn, link nội bộ `/runs/...` mở trong app). Tool trả `needs_confirmation` → card "Needs your confirmation" ở cuối lượt; nút Confirm/Cancel chỉ gửi một tin nhắn, agent mới là bên giữ `confirm_token` và gọi lại tool. Card chỉ còn nút khi chưa có tin nhắn nào sau nó. Nút Stop khi đang chạy; lượt nào cũng hiện cost + thời gian. Server không bật trợ lý (`/api/system` `assistant: false`) thì chỉ đọc được hội thoại cũ.
 
 ## 6. Factory-as-code (ví dụ)
 
