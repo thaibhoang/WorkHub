@@ -444,6 +444,9 @@ export interface ProposalRow {
   decision_comment: string | null
   rolled_out_at: string | null
   rolled_out_version: string | null
+  /** Pull request opened for the change (factory with `github:`). */
+  pr_url: string | null
+  pr_number: number | null
 }
 
 /** Pipeline metrics of one factory_version. */
@@ -559,6 +562,8 @@ export interface UpdateCheck {
   dirty: boolean
   head: string
   commits: { sha: string; subject: string }[]
+  /** Local commits the remote branch lacks (e.g. a cherry-picked proposal). */
+  local: { sha: string; subject: string }[]
   blocked: string | null
 }
 

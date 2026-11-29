@@ -10,6 +10,7 @@ wh-eventstore.workspace = true
 wh-metrics.workspace = true
 wh-factory.workspace = true
 wh-improver.workspace = true
+wh-github.workspace = true
 wh-bench.workspace = true
 wh-assistant.workspace = true
 anyhow.workspace = true

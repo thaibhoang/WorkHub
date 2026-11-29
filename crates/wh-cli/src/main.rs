@@ -427,6 +427,8 @@ enum ProposalCmd {
         comment: Option<String>,
         #[arg(long)]
         apply: bool,
+        #[command(flatten)]
+        how: ApplyOpts,
     },
     /// Reject with a comment the improver will read next time
     Reject {
@@ -434,14 +436,32 @@ enum ProposalCmd {
         #[arg(long)]
         comment: String,
     },
-    /// Cherry-pick an approved proposal onto the factory repo's current branch
-    Apply { id: ProposalId },
+    /// Roll out an approved proposal: a pull request when the factory has `github:`,
+    /// otherwise a cherry-pick onto the factory repo's current branch
+    Apply {
+        id: ProposalId,
+        #[command(flatten)]
+        how: ApplyOpts,
+    },
     /// Close an approved proposal without rolling it out (e.g. its repo is gone)
     Withdraw {
         id: ProposalId,
         #[arg(long)]
         comment: String,
     },
+}
+
+/// How `wh proposal apply` rolls a proposal out.
+#[derive(clap::Args)]
+struct ApplyOpts {
+    /// The proposal's factory; with `github:` the change goes out as a pull request
+    #[arg(long, env = "WH_FACTORY", default_value = "factory/factory.yaml")]
+    factory: PathBuf,
+    /// Cherry-pick onto the factory repo's current branch even if the factory has `github:`
+    #[arg(long)]
+    cherry_pick: bool,
+    #[arg(long, env = "WH_GH_BIN", default_value = "gh")]
+    gh_bin: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -892,12 +912,11 @@ async fn main() -> Result<()> {
         }
         Cmd::Proposal { cmd } => match cmd {
             ProposalCmd::Show { id } => show_proposal(&store, id).await?,
-            ProposalCmd::Approve { id, comment, apply } => {
+            ProposalCmd::Approve { id, comment, apply, how } => {
                 wh_improver::commands::decide(&store, local_user(), id, true, comment).await?;
                 println!("approved");
                 if apply {
-                    let v = wh_improver::commands::apply(&store, local_user(), id).await?;
-                    println!("applied: factory version is now {v}; restart the foreman to use it");
+                    println!("{}", apply_proposal(&store, id, how).await?);
                 } else {
                     println!("roll it out with: wh proposal apply {id}");
                 }
@@ -906,10 +925,7 @@ async fn main() -> Result<()> {
                 wh_improver::commands::decide(&store, local_user(), id, false, Some(comment)).await?;
                 println!("rejected");
             }
-            ProposalCmd::Apply { id } => {
-                let v = wh_improver::commands::apply(&store, local_user(), id).await?;
-                println!("applied: factory version is now {v}; restart the foreman to use it");
-            }
+            ProposalCmd::Apply { id, how } => println!("{}", apply_proposal(&store, id, how).await?),
             ProposalCmd::Withdraw { id, comment } => {
                 wh_improver::commands::withdraw(&store, local_user(), id, comment).await?;
                 println!("withdrawn");
@@ -1767,6 +1783,23 @@ fn read_password(from_stdin: bool) -> Result<String> {
     Ok(pw)
 }
 
+/// Roll out an approved proposal (pull request or cherry-pick, see `ApplyOpts`).
+async fn apply_proposal(store: &EventStore, id: ProposalId, how: ApplyOpts) -> anyhow::Result<String> {
+    let factory = if how.cherry_pick {
+        None
+    } else {
+        match Factory::load(&how.factory) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                eprintln!("note: cannot load {} ({e:#}); cherry-picking", how.factory.display());
+                None
+            }
+        }
+    };
+    let gh = wh_github::Gh::new(how.gh_bin);
+    Ok(wh_github::proposal::apply_proposal(store, factory.as_ref(), &gh, local_user(), id).await?.message())
+}
+
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
@@ -1858,3 +1891,4 @@ mod tests {
         assert!(matches!(cli.cmd, Cmd::Task { cmd: TaskCmd::Create { no_factory: true, .. } }));
     }
 }
+

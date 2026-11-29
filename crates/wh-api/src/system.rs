@@ -92,6 +92,9 @@ pub struct UpdateCheck {
     pub dirty: bool,
     pub head: String,
     pub commits: Vec<Commit>,
+    /// Commits on the local branch that the remote branch does not have
+    /// (e.g. a proposal applied by cherry-pick and never pushed).
+    pub local: Vec<Commit>,
     /// Why an update cannot run now, if it cannot.
     pub blocked: Option<String>,
 }
@@ -176,15 +179,17 @@ impl Updater {
         let dirty = !git(&self.repo, &["status", "--porcelain", "--untracked-files=no"]).await?.is_empty();
         let head = git(&self.repo, &["rev-parse", "HEAD"]).await?;
         git(&self.repo, &["fetch", "--quiet", &self.remote, &self.branch]).await?;
-        let range = format!("HEAD..{}/{}", self.remote, self.branch);
-        let log = git(&self.repo, &["log", "--format=%h%x09%s", &range]).await?;
-        let commits = log
-            .lines()
-            .filter_map(|l| l.split_once('\t'))
-            .map(|(sha, subject)| Commit { sha: sha.into(), subject: subject.into() })
-            .collect();
-        let blocked = self.blocked(&branch, dirty);
-        Ok(UpdateCheck { branch, expected_branch: self.branch.clone(), dirty, head, commits, blocked })
+        let (commits, local) = self.compare().await?;
+        let blocked = self.blocked(&branch, dirty).or_else(|| self.diverged(&local, commits.len()));
+        Ok(UpdateCheck { branch, expected_branch: self.branch.clone(), dirty, head, commits, local, blocked })
+    }
+
+    /// Commits the remote branch would bring in, and local ones it lacks (after a fetch).
+    async fn compare(&self) -> anyhow::Result<(Vec<Commit>, Vec<Commit>)> {
+        let upstream = format!("{}/{}", self.remote, self.branch);
+        let incoming = log_range(&self.repo, &format!("HEAD..{upstream}")).await?;
+        let local = log_range(&self.repo, &format!("{upstream}..HEAD")).await?;
+        Ok((incoming, local))
     }
 
     fn blocked(&self, branch: &str, dirty: bool) -> Option<String> {
@@ -198,6 +203,10 @@ impl Updater {
         } else {
             None
         }
+    }
+
+    fn diverged(&self, local: &[Commit], incoming: usize) -> Option<String> {
+        diverged(&self.repo, &self.remote, &self.branch, local, incoming)
     }
 
     /// Start an update in the background. While one waits for running stages,
@@ -284,6 +293,11 @@ impl Updater {
 
         self.step("pull", StepStatus::Running);
         self.cmd("pull", "git", &["fetch", &self.remote, &self.branch], &repo).await?;
+        let (incoming, local) = self.compare().await.map_err(err)?;
+        if let Some(why) = self.diverged(&local, incoming.len()) {
+            self.say("pull", &why);
+            return Err(why);
+        }
         let target = format!("{}/{}", self.remote, self.branch);
         self.cmd("pull", "git", &["merge", "--ff-only", &target], &repo).await?;
         let to = git(&repo, &["rev-parse", "HEAD"]).await.map_err(err)?;
@@ -413,6 +427,39 @@ async fn git(repo: &Path, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+async fn log_range(repo: &Path, range: &str) -> anyhow::Result<Vec<Commit>> {
+    let log = git(repo, &["log", "--format=%h%x09%s", range]).await?;
+    Ok(log
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(sha, subject)| Commit { sha: sha.into(), subject: subject.into() })
+        .collect())
+}
+
+/// Why a fast-forward is impossible: the local branch has commits the remote
+/// lacks while the remote has moved on. Either alone is fine: local commits
+/// with nothing new upstream mean nothing to pull, and new upstream commits
+/// alone fast-forward.
+fn diverged(repo: &Path, remote: &str, branch: &str, local: &[Commit], incoming: usize) -> Option<String> {
+    if local.is_empty() || incoming == 0 {
+        return None;
+    }
+    let mut list: Vec<String> = local.iter().take(3).map(|c| format!("{} {}", c.sha, c.subject)).collect();
+    if local.len() > 3 {
+        list.push(format!("… {} more", local.len() - 3));
+    }
+    let n = local.len();
+    Some(format!(
+        "'{branch}' has {n} local commit{s} that {remote}/{branch} does not ({list}), and {remote}/{branch} has {incoming} new \
+         commit{s2}, so it cannot fast-forward. Get the local commit{s} onto {remote}/{branch} through a pull request, or run \
+         `git rebase {remote}/{branch}` in {repo}",
+        s = if n == 1 { "" } else { "s" },
+        s2 = if incoming == 1 { "" } else { "s" },
+        list = list.join("; "),
+        repo = repo.display(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,5 +472,19 @@ mod tests {
         }
         assert!(s.len() <= OUTPUT_TAIL);
         assert!(s.ends_with("dòng 19999\n"));
+    }
+
+    #[test]
+    fn only_local_plus_incoming_commits_block() {
+        let c = |sha: &str, subject: &str| Commit { sha: sha.into(), subject: subject.into() };
+        let repo = Path::new("/srv/wh");
+        let local = [c("7c87a7e", "proposal: reject empty diffs")];
+        assert_eq!(diverged(repo, "origin", "main", &[], 6), None);
+        assert_eq!(diverged(repo, "origin", "main", &local, 0), None);
+        let why = diverged(repo, "origin", "main", &local, 6).unwrap();
+        assert!(why.contains("1 local commit that origin/main does not (7c87a7e proposal: reject empty diffs)"), "{why}");
+        assert!(why.contains("6 new commits") && why.contains("git rebase origin/main` in /srv/wh"), "{why}");
+        let many: Vec<Commit> = (0..5).map(|i| c(&format!("{i}"), "x")).collect();
+        assert!(diverged(repo, "origin", "main", &many, 1).unwrap().contains("… 2 more"));
     }
 }

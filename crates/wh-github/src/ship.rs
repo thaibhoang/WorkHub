@@ -85,17 +85,24 @@ struct PrRef {
     url: String,
 }
 
-/// Push the task branch and make sure an open PR exists for it. Idempotent: a
-/// second call pushes again (a no-op or a fast-forward) and finds the same PR.
-/// Returns the `TaskShipped` event to record.
-pub async fn ship(gh: &Gh, f: &Factory, task: TaskId, state: &TaskState) -> CliResult<TaskEvent> {
+/// What `push_and_open` did.
+pub struct Opened {
+    pub repo: String,
+    pub number: u64,
+    pub url: String,
+    pub commit: String,
+    pub created: bool,
+}
+
+/// Push `branch` of the repo at `dir` to the factory's GitHub remote and make
+/// sure an open PR exists for it (`title`/`body` only for a new one). Idempotent:
+/// a second call pushes again (a no-op or a fast-forward) and finds the same PR.
+pub async fn push_and_open(gh: &Gh, f: &Factory, dir: &Path, branch: &str, title: &str, body: &str) -> CliResult<Opened> {
     let g = f.github.as_ref().ok_or_else(|| CliError {
         class: FailureClass::EnvSetup,
         message: format!("factory '{}' has no `github:` section", f.name),
     })?;
     let repo = resolve_repo(f, g).await?;
-    let branch = task_branch(task);
-    let dir: &Path = &f.repo;
     let commit = git(dir, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).await.map_err(|_| CliError {
         class: FailureClass::EnvSetup,
         message: format!("branch {branch} does not exist in {}", dir.display()),
@@ -104,32 +111,42 @@ pub async fn ship(gh: &Gh, f: &Factory, task: TaskId, state: &TaskState) -> CliR
     git(dir, &["push", "--quiet", &g.remote, &refspec]).await?;
 
     let existing: Vec<PrRef> = gh
-        .json(Some(dir), &["pr", "list", "--repo", &repo, "--head", &branch, "--state", "open", "--json", "number,url"])
+        .json(Some(dir), &["pr", "list", "--repo", &repo, "--head", branch, "--state", "open", "--json", "number,url"])
         .await?;
-    let (number, url, created) = match existing.into_iter().next() {
-        Some(pr) => (pr.number, pr.url, false),
-        None => {
-            let title = state.title.trim().to_owned();
-            let mut args = vec!["pr", "create", "--repo", &repo, "--head", &branch, "--title", &title, "--body-file", "-"];
-            if let Some(base) = &g.base {
-                args.extend(["--base", base]);
-            }
-            if g.draft {
-                args.push("--draft");
-            }
-            for l in &g.labels {
-                args.extend(["--label", l]);
-            }
-            let out = gh.run_stdin(Some(dir), &args, &pr_body(task, state, &repo)).await?;
-            let url = out.lines().rev().find(|l| l.contains("/pull/")).unwrap_or("").trim().to_owned();
-            let number = parse_pr_number(&url).ok_or_else(|| CliError {
-                class: FailureClass::Infra,
-                message: format!("could not read the PR url from `gh pr create`: {}", out.trim()),
-            })?;
-            (number, url, true)
-        }
+    if let Some(pr) = existing.into_iter().next() {
+        return Ok(Opened { repo, number: pr.number, url: pr.url, commit, created: false });
+    }
+    let title = title.trim();
+    let mut args = vec!["pr", "create", "--repo", &repo, "--head", branch, "--title", title, "--body-file", "-"];
+    if let Some(base) = &g.base {
+        args.extend(["--base", base]);
+    }
+    if g.draft {
+        args.push("--draft");
+    }
+    for l in &g.labels {
+        args.extend(["--label", l]);
+    }
+    let out = gh.run_stdin(Some(dir), &args, body).await?;
+    let url = out.lines().rev().find(|l| l.contains("/pull/")).unwrap_or("").trim().to_owned();
+    let number = parse_pr_number(&url).ok_or_else(|| CliError {
+        class: FailureClass::Infra,
+        message: format!("could not read the PR url from `gh pr create`: {}", out.trim()),
+    })?;
+    Ok(Opened { repo, number, url, commit, created: true })
+}
+
+/// Push the task branch and make sure an open PR exists for it.
+/// Returns the `TaskShipped` event to record.
+pub async fn ship(gh: &Gh, f: &Factory, task: TaskId, state: &TaskState) -> CliResult<TaskEvent> {
+    let branch = task_branch(task);
+    let repo = match &f.github {
+        Some(g) => resolve_repo(f, g).await?,
+        None => String::new(),
     };
-    Ok(TaskEvent::TaskShipped { repo, pr_number: number, pr_url: url, branch, commit, created })
+    let body = pr_body(task, state, &repo);
+    let o = push_and_open(gh, f, &f.repo, &branch, &state.title, &body).await?;
+    Ok(TaskEvent::TaskShipped { repo: o.repo, pr_number: o.number, pr_url: o.url, branch, commit: o.commit, created: o.created })
 }
 
 #[cfg(test)]
