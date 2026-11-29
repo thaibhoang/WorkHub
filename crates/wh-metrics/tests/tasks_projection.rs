@@ -20,7 +20,7 @@ async fn projection_tracks_state_and_rebuild_is_identical(pool: PgPool) {
     let (a, b) = (TaskId::new(), TaskId::new());
     append(&store, a, TaskEvent::TaskCreated { title: "A".into(), body: None, source: TaskSource::Cli, factory: None, benchmark: None, external_ref: None, parent: None, draft: false, autopilot: false }).await;
     append(&store, b, TaskEvent::TaskCreated { title: "B".into(), body: None, source: TaskSource::Cli, factory: None, benchmark: None, external_ref: None, parent: None, draft: false, autopilot: false }).await;
-    append(&store, a, TaskEvent::StageEntered { stage: "spec".into(), feedback: None }).await;
+    append(&store, a, TaskEvent::StageEntered { stage: "spec".into(), feedback: None, continuation: false }).await;
     append(&store, b, TaskEvent::TaskCancelled { reason: "dup".into() }).await;
 
     let mut proj = TasksProjection::new(pool.clone());
@@ -45,8 +45,8 @@ async fn redelivered_events_are_ignored(pool: PgPool) {
     let store = EventStore::new(pool.clone());
     let a = TaskId::new();
     append(&store, a, TaskEvent::TaskCreated { title: "A".into(), body: None, source: TaskSource::Cli, factory: None, benchmark: None, external_ref: None, parent: None, draft: false, autopilot: false }).await;
-    append(&store, a, TaskEvent::StageEntered { stage: "spec".into(), feedback: None }).await;
-    append(&store, a, TaskEvent::StageEntered { stage: "implement".into(), feedback: None }).await;
+    append(&store, a, TaskEvent::StageEntered { stage: "spec".into(), feedback: None, continuation: false }).await;
+    append(&store, a, TaskEvent::StageEntered { stage: "implement".into(), feedback: None, continuation: false }).await;
 
     let mut proj = TasksProjection::new(pool.clone());
     let sub = Subscription::new(store.clone());
@@ -63,7 +63,7 @@ async fn awaiting_input_keeps_the_stage_until_answered(pool: PgPool) {
     let store = EventStore::new(pool.clone());
     let a = TaskId::new();
     append(&store, a, TaskEvent::TaskCreated { title: "A".into(), body: None, source: TaskSource::Cli, factory: None, benchmark: None, external_ref: None, parent: None, draft: false, autopilot: false }).await;
-    append(&store, a, TaskEvent::StageEntered { stage: "spec".into(), feedback: None }).await;
+    append(&store, a, TaskEvent::StageEntered { stage: "spec".into(), feedback: None, continuation: false }).await;
     append(&store, a, TaskEvent::AgentAsked { stage: "spec".into(), session: wh_core::SessionId::new(), questions: vec![], resume: None }).await;
 
     let mut proj = TasksProjection::new(pool.clone());
@@ -76,5 +76,12 @@ async fn awaiting_input_keeps_the_stage_until_answered(pool: PgPool) {
     sub.catch_up(&mut proj).await.unwrap();
     let row = TasksProjection::list(&pool).await.unwrap().remove(0);
     assert_eq!((row.status.as_str(), row.current_stage.as_deref()), ("running", Some("spec")));
+    assert_eq!(row.rework_loops, 0);
+
+    // A restart after a lost session keeps the feedback but is not a rework.
+    let restart = TaskEvent::StageEntered { stage: "spec".into(), feedback: Some("fix".into()), continuation: true };
+    append(&store, a, restart).await;
+    sub.catch_up(&mut proj).await.unwrap();
+    let row = TasksProjection::list(&pool).await.unwrap().remove(0);
     assert_eq!(row.rework_loops, 0);
 }

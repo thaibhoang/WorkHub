@@ -185,7 +185,7 @@ async fn keeps_a_running_session_when_its_pr_is_closed(pool: PgPool) {
     let (repo, _) = repo_with_remote(dir.path());
     let data = dir.path().join("data");
 
-    let rework = TaskEvent::StageEntered { stage: "implement".into(), feedback: Some("fix CI".into()) };
+    let rework = TaskEvent::StageEntered { stage: "implement".into(), feedback: Some("fix CI".into()), continuation: false };
     let t = task(&store, Some(rework)).await;
     let running = session(&store, t, false).await;
     append(&store, &t.stream_id(), t, TaskEvent::PrClosed { closed_at: None }).await;
@@ -231,7 +231,7 @@ async fn paused_stage_keeps_its_directories_until_it_is_over(pool: PgPool) {
         dry_run: false,
         task_db: None,
     };
-    let entered = || TaskEvent::StageEntered { stage: "implement".into(), feedback: None };
+    let entered = || TaskEvent::StageEntered { stage: "implement".into(), feedback: None, continuation: false };
     let completed = |paused| SessionEvent::AgentSessionCompleted {
         num_turns: 1,
         duration_ms: 1,

@@ -9,9 +9,22 @@ use crate::ids::{FactoryId, SessionId};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Actor {
-    Human { user: String },
+    /// `via` names the channel a human acted through when it was not the CLI or the
+    /// UI directly, e.g. `"mcp"` or `"assistant:<thread>"` (absent in older events).
+    Human {
+        user: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<String>,
+    },
     Agent { session: SessionId },
     System { component: String },
+}
+
+impl Actor {
+    /// A human acting directly (CLI, UI).
+    pub fn human(user: impl Into<String>) -> Self {
+        Self::Human { user: user.into(), via: None }
+    }
 }
 
 /// Metadata carried by every event. `correlation_id` groups everything belonging

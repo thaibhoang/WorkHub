@@ -67,7 +67,8 @@ pub struct TaskStateDto {
     pub parent: Option<TaskId>,
     /// Gates and questions are decided by the autopilot agent.
     pub autopilot: bool,
-    /// The questions to answer; set only while the task is `awaiting_input`.
+    /// Questions an agent asked that wait for an answer (`POST /tasks/:id/answer`);
+    /// set only while the task is `awaiting_input`.
     pub pending_questions: Option<PendingQuestionsDto>,
 }
 
@@ -75,6 +76,7 @@ pub struct TaskStateDto {
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingQuestionsDto {
     pub stage: String,
+    /// The asking session; pass it back when answering.
     pub session: SessionId,
     pub questions: Vec<Question>,
 }
@@ -197,11 +199,11 @@ impl From<&TaskState> for TaskStateDto {
             pr_rework_loops: s.pr_rework_loops,
             parent: s.parent,
             autopilot: s.autopilot,
-            pending_questions: s.pending_questions.as_ref().map(|p| PendingQuestionsDto {
-                stage: p.stage.clone(),
-                session: p.session,
-                questions: p.questions.clone(),
-            }),
+            pending_questions: s
+                .pending_questions
+                .as_ref()
+                .filter(|_| matches!(s.status, TaskStatus::AwaitingInput { .. }))
+                .map(|p| PendingQuestionsDto { stage: p.stage.clone(), session: p.session, questions: p.questions.clone() }),
             external_ref: s
                 .external_ref
                 .as_ref()
@@ -533,10 +535,12 @@ pub struct GateBody {
 
 #[derive(Debug, Deserialize)]
 pub struct AnswerBody {
-    /// Session whose questions are being answered (409 if they are no longer pending).
-    pub session: SessionId,
-    /// `answers[i]` answers `questions[i]`.
+    /// `answers[i]` answers question `i`.
     pub answers: Vec<Answer>,
+    /// The session whose questions these answer (from `pending_questions.session`), so
+    /// newer questions are never answered by mistake (409 if they are no longer pending).
+    #[serde(default)]
+    pub session: Option<SessionId>,
 }
 
 #[derive(Debug, Deserialize)]

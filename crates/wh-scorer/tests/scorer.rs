@@ -117,7 +117,7 @@ async fn create_task(store: &EventStore, factory: Option<&str>) -> TaskId {
         draft: false,
         autopilot: false,
     };
-    let meta = EventMeta::new(task.0, Actor::Human { user: "t".into() });
+    let meta = EventMeta::new(task.0, Actor::human("t"));
     store.append(&task.stream_id(), ExpectedVersion::NoStream, vec![NewEvent::from_domain(&ev, meta).unwrap()]).await.unwrap();
     task
 }
@@ -148,6 +148,7 @@ async fn run_stage(store: &EventStore, factory: &Factory, data: &Path, task: Tas
         verdict_required: false,
         task_expected_version: None,
         feedback: None,
+        continuation: false,
         factory_version: Some(factory.version.clone()),
         benchmark: None,
         sandbox: Default::default(),

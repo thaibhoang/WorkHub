@@ -1,12 +1,16 @@
 //! Phase 8 end to end, without GitHub: a fake `gh` script answers from JSON files
 //! and a bare git repo stands in for the remote.
 
-use std::{path::Path, process::Command};
+use std::{
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex},
+};
 
 use sqlx::PgPool;
 use tokio::sync::mpsc::UnboundedSender;
 use wh_core::{
-    Actor, EventMeta, NewEvent, TaskId,
+    Actor, Answer, EventMeta, NewEvent, TaskId,
     session::TokenUsage,
     task::{TaskEvent, TaskSource, TaskStatus},
 };
@@ -14,7 +18,7 @@ use wh_eventstore::{EventStore, ExpectedVersion};
 use wh_factory::Factory;
 use wh_foreman::{Dispatch, Foreman};
 use wh_github::{Gh, GithubService};
-use wh_runner::{AgentRequest, AgentRuntime, Outcome, OutcomeStatus, Runner, RunnerConfig, Signal};
+use wh_runner::{AgentRequest, AgentRuntime, Outcome, OutcomeStatus, Runner, RunnerConfig, SessionMode, Signal};
 
 /// Implement appends a line (and records the feedback it got); review always approves.
 struct Fake;
@@ -271,7 +275,7 @@ async fn ship_gate_then_failed_ship_blocks_and_resume_retries(pool: PgPool) {
     let append = |ev: TaskEvent, v: ExpectedVersion| {
         let store = store.clone();
         async move {
-            let meta = EventMeta::new(task.0, Actor::Human { user: "tester".into() });
+            let meta = EventMeta::new(task.0, Actor::human("tester"));
             store.append(&task.stream_id(), v, vec![NewEvent::from_domain(&ev, meta).unwrap()]).await.unwrap();
         }
     };
@@ -319,7 +323,7 @@ async fn conflicting_pr_is_gated_merged_resolved_and_pushed_to_the_same_pr(pool:
         draft: false,
         autopilot: false,
     };
-    let meta = || EventMeta::new(task.0, Actor::Human { user: "tester".into() });
+    let meta = || EventMeta::new(task.0, Actor::human("tester"));
     store.append(&task.stream_id(), ExpectedVersion::NoStream, vec![NewEvent::from_domain(&created, meta()).unwrap()]).await.unwrap();
     let mut fm = foreman(&store, &env);
     let state = fm.drive(task).await.unwrap();
@@ -385,6 +389,73 @@ async fn conflicting_pr_is_gated_merged_resolved_and_pushed_to_the_same_pr(pool:
     assert_eq!(loops, (1, 0));
 }
 
+/// `Fake`, except that the first conflict-resolution turn asks a question.
+#[derive(Clone, Default)]
+struct Asking {
+    /// Prompt of every conflict-resolution turn, with whether it resumed a conversation.
+    turns: Arc<Mutex<Vec<(String, bool)>>>,
+}
+
+impl AgentRuntime for Asking {
+    fn name(&self) -> &str {
+        "fake"
+    }
+    async fn run(&self, req: &AgentRequest, tx: UnboundedSender<Signal>) -> Outcome {
+        tx.send(Signal::Ready { runtime_session_id: Some("conversation".into()), model: None }).unwrap();
+        let resumed = matches!(req.session, SessionMode::Resume(_));
+        if resumed || req.prompt.contains("## Merge conflicts") {
+            let mut turns = self.turns.lock().unwrap();
+            turns.push((req.prompt.clone(), resumed));
+            if turns.len() == 1 {
+                return ok(r#"QUESTION: {"text": "Which?", "options": ["A", "B"]}"#);
+            }
+        }
+        Fake.run(req, tx).await
+    }
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn restarted_conflict_stage_merges_the_base_again(pool: PgPool) {
+    let env = setup("github: { repo: acme/demo }");
+    let store = EventStore::new(pool);
+    let (task, pushed) = shipped_task(&store, &env).await;
+
+    let other = env._dir.path().join("other");
+    git(env._dir.path(), &["clone", "-q", env.remote.to_str().unwrap(), other.to_str().unwrap()]);
+    std::fs::write(other.join("impl.txt"), "from main\n").unwrap();
+    git(&other, &["add", "."]);
+    git(&other, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "main moves"]);
+    git(&other, &["push", "-q", "origin", "main"]);
+    let main = git(&env.remote, &["rev-parse", "main"]);
+    env.write("pr_view.json", conflicting_view(&pushed));
+    let svc = GithubService::new(store.clone(), env.factory.clone(), env.gh()).unwrap();
+    svc.sync_once().await.unwrap();
+
+    let fake = Asking::default();
+    let runner = Runner::new(store.clone(), fake.clone(), RunnerConfig { data_dir: env.data.clone() });
+    let mut fm = Foreman::new(store.clone(), env.factory.clone(), runner, Dispatch::Inline)
+        .with_gh(env.gh())
+        .with_pause(true);
+    let state = fm.drive(task).await.unwrap();
+    let home = state.paused.expect("paused on the question").resume.unwrap().home_session.to_string();
+    std::fs::remove_dir_all(env.data.join("worktrees").join(home)).unwrap();
+
+    let answer = Answer { option: Some("A".into()), text: None };
+    let actor = Actor::human("tester");
+    wh_api::commands::answer(&store, actor, task, None, vec![answer]).await.unwrap();
+    let state = fm.drive(task).await.unwrap();
+    assert_eq!(state.status, TaskStatus::Shipped);
+    assert!(state.conflict.is_none());
+
+    let turns = fake.turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 2);
+    let (prompt, resumed) = &turns[1];
+    assert!(!resumed, "a new session, not a resume");
+    assert!(prompt.contains("## Merge conflicts") && prompt.contains("Which?\nAnswer: A"), "{prompt}");
+    let branch = wh_core::task::task_branch(task);
+    git(&env.remote, &["merge-base", "--is-ancestor", &main, &branch]);
+}
+
 /// A task driven until it waits on its PR, with the pushed commit.
 async fn shipped_task(store: &EventStore, env: &Env) -> (TaskId, String) {
     let task = TaskId::new();
@@ -399,7 +470,7 @@ async fn shipped_task(store: &EventStore, env: &Env) -> (TaskId, String) {
         draft: false,
         autopilot: false,
     };
-    let meta = EventMeta::new(task.0, Actor::Human { user: "tester".into() });
+    let meta = EventMeta::new(task.0, Actor::human("tester"));
     store.append(&task.stream_id(), ExpectedVersion::NoStream, vec![NewEvent::from_domain(&created, meta).unwrap()]).await.unwrap();
     let state = foreman(store, env).drive(task).await.unwrap();
     assert_eq!(state.status, TaskStatus::Shipped);
@@ -433,8 +504,8 @@ async fn conflict_while_the_task_is_not_shipped_is_not_recorded(pool: PgPool) {
     let svc = GithubService::new(store.clone(), env.factory.clone(), env.gh()).unwrap();
 
     let version = store.read_stream(&task.stream_id()).await.unwrap().last().unwrap().stream_version;
-    let entered = TaskEvent::StageEntered { stage: "implement".into(), feedback: None };
-    let meta = EventMeta::new(task.0, Actor::Human { user: "tester".into() });
+    let entered = TaskEvent::StageEntered { stage: "implement".into(), feedback: None, continuation: false };
+    let meta = EventMeta::new(task.0, Actor::human("tester"));
     store
         .append(&task.stream_id(), ExpectedVersion::Exact(version), vec![NewEvent::from_domain(&entered, meta).unwrap()])
         .await
@@ -461,7 +532,7 @@ async fn closed_pr_blocks_the_task(pool: PgPool) {
         draft: false,
         autopilot: false,
     };
-    let meta = EventMeta::new(task.0, Actor::Human { user: "tester".into() });
+    let meta = EventMeta::new(task.0, Actor::human("tester"));
     store.append(&task.stream_id(), ExpectedVersion::NoStream, vec![NewEvent::from_domain(&created, meta).unwrap()]).await.unwrap();
     let mut fm = foreman(&store, &env);
     assert_eq!(fm.drive(task).await.unwrap().status, TaskStatus::Shipped);

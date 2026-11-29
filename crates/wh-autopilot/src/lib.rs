@@ -280,6 +280,8 @@ impl<R: AgentRuntime + 'static> Inner<R> {
             container: None,
             env: Default::default(),
             session: SessionMode::Ephemeral,
+            mcp_config: None,
+            append_system_prompt: None,
         };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let o = self.runtime.run(&req, tx).await;

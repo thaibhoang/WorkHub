@@ -185,6 +185,31 @@ enum Cmd {
         /// Behind a reverse proxy on this host: read the client IP from X-Real-IP
         #[arg(long, env = "WH_TRUST_PROXY", value_parser = clap::builder::BoolishValueParser::new())]
         trust_proxy: bool,
+        /// Do not run the chat assistant (/assistant in the UI)
+        #[arg(long, env = "WH_NO_ASSISTANT", value_parser = clap::builder::BoolishValueParser::new())]
+        no_assistant: bool,
+        /// Model of the chat assistant
+        #[arg(long, env = "WH_ASSISTANT_MODEL", default_value = "claude-sonnet-5-5")]
+        assistant_model: String,
+        /// Budget of one assistant answer, in USD
+        #[arg(long, env = "WH_ASSISTANT_BUDGET", default_value_t = 0.5)]
+        assistant_budget: f64,
+    },
+    /// MCP server over stdio: lets a chat agent (Claude Code, the assistant) read and
+    /// act on WorkHub as you (`claude mcp add workhub -- wh mcp`)
+    Mcp {
+        /// Factory for tasks created through it
+        #[arg(long, env = "WH_FACTORY", default_value = "factory/factory.yaml")]
+        factory: PathBuf,
+        /// Directory of benchmark suites it may run
+        #[arg(long, env = "WH_BENCH_DIR", default_value = "benchmarks")]
+        bench_dir: PathBuf,
+        /// User recorded on events (default: $USER)
+        #[arg(long)]
+        actor: Option<String>,
+        /// Channel recorded on events with the user
+        #[arg(long, default_value = "mcp")]
+        via: String,
     },
     /// Manage login users for `wh serve --auth`
     User {
@@ -570,20 +595,47 @@ async fn main() -> Result<()> {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     dotenvy::dotenv().ok();
+    // Logs go to stderr: stdout carries command output (and JSON-RPC for `wh mcp`).
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
     let url = cli
         .database_url
         .or_else(|| std::env::var("DATABASE_URL").ok())
         .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set (see .env.example)"))?;
-    // Every following consumer (5 projections, SSE, foreman, scorer, improver, bench, autopilot)
+    // Every following consumer (6 projections, SSE, foreman, scorer, improver, bench, autopilot, assistant)
     // holds a LISTEN connection for its lifetime, so leave plenty of room for queries.
     let pool = PgPoolOptions::new().max_connections(24).connect(&url).await?;
     let store = EventStore::new(pool.clone());
 
     match cli.cmd {
+        Cmd::Mcp { factory, bench_dir, actor, via } => {
+            let f = match Factory::load(&factory) {
+                Ok(f) => Some(std::sync::Arc::new(f)),
+                Err(e) => {
+                    eprintln!("wh mcp: no factory ({e:#}); tasks created through it run without a pipeline");
+                    None
+                }
+            };
+            let user = actor.unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "unknown".into()));
+            let state = wh_api::AppState {
+                store: store.clone(),
+                factory: f,
+                live: wh_api::Live::detached(store.head_seq().await?),
+                bench_dir: std::fs::canonicalize(&bench_dir).unwrap_or(bench_dir),
+                auth: wh_api::auth::AuthConfig::acting_as(user, Some(via)),
+                self_update: wh_api::system::SelfUpdate::Disabled("not offered over MCP".into()),
+                assistant: false,
+            };
+            // A shared secret lets the assistant's UI confirm actions this server asked about.
+            let confirm = match std::env::var("WH_MCP_SECRET") {
+                Ok(s) if !s.is_empty() => wh_mcp::Confirmer::new(&s),
+                _ => wh_mcp::Confirmer::random(),
+            };
+            wh_mcp::WorkHub::new(state, confirm).serve_stdio().await?;
+        }
         Cmd::User { cmd } => match cmd {
             UserCmd::Add { username, password_stdin } => {
                 let pw = read_password(password_stdin)?;
@@ -956,6 +1008,9 @@ async fn main() -> Result<()> {
             auth,
             public_url,
             trust_proxy,
+            no_assistant,
+            assistant_model,
+            assistant_budget,
         } => {
             if !auth && !addr.ip().is_loopback() {
                 anyhow::bail!("refusing to serve on {addr} without --auth (anyone who can reach it could run agents)");
@@ -997,7 +1052,29 @@ async fn main() -> Result<()> {
                 bench_dir: std::fs::canonicalize(&bench_dir).unwrap_or(bench_dir),
                 auth: wh_api::auth::AuthConfig::new(auth, public_url, trust_proxy),
                 self_update,
+                assistant: !no_assistant,
             };
+            let assistant_cfg = wh_assistant::Config {
+                model: Some(assistant_model),
+                budget_usd: assistant_budget,
+                timeout: std::time::Duration::from_secs(10 * 60),
+                data_dir: data_dir(),
+                mcp: wh_assistant::McpLaunch {
+                    command: std::env::current_exe()?,
+                    args: vec![
+                        "--factory".into(),
+                        std::fs::canonicalize(&factory).unwrap_or(factory.clone()).display().to_string(),
+                        "--bench-dir".into(),
+                        state.bench_dir.display().to_string(),
+                    ],
+                    // One secret for every turn, so a confirmation token from one answer works in the next.
+                    env: std::collections::BTreeMap::from([
+                        ("DATABASE_URL".to_owned(), url.clone()),
+                        ("WH_MCP_SECRET".to_owned(), format!("{:032x}", rand::random::<u128>())),
+                    ]),
+                },
+            };
+            let assistant = run_assistant(&store, assistant_cfg, claude_bin.clone(), !no_assistant);
             println!("WorkHub on http://{addr}  (Ctrl+C to stop)");
             let api = wh_api::serve(addr, state, web_dir, ctrl_c());
             let pipeline = async {
@@ -1022,10 +1099,11 @@ async fn main() -> Result<()> {
                     _ => Ok(()),
                 }
             };
-            let (a, b, c) = tokio::join!(api, pipeline, run_projections(&store));
+            let (a, b, c, d) = tokio::join!(api, pipeline, run_projections(&store), assistant);
             a?;
             b?;
             c?;
+            d?;
         }
         Cmd::Run(args) => run_agent(&store, args).await?,
         Cmd::Sandbox { cmd } => sandbox_cmd(&store, cmd).await?,
@@ -1217,6 +1295,21 @@ async fn run_autopilot(store: &EventStore, f: Factory, max_parallel: usize, clau
     Subscription::new(store.clone()).run(&mut svc, ctrl_c()).await
 }
 
+/// Chat assistant until Ctrl+C: settle turns a previous process left running, then
+/// answer messages as they arrive.
+async fn run_assistant(store: &EventStore, cfg: wh_assistant::Config, claude_bin: PathBuf, enabled: bool) -> Result<()> {
+    if !enabled {
+        return Ok(());
+    }
+    println!("assistant: {} (budget ${} per answer)", cfg.model.as_deref().unwrap_or("default model"), cfg.budget_usd);
+    let mut svc = wh_assistant::AssistantService::new(store.clone(), ClaudeCode::new(claude_bin), cfg, wh_assistant::Dispatch::Spawn);
+    svc.start_from_head_if_new().await?;
+    for t in svc.recover().await? {
+        println!("assistant: thread {t} was interrupted by the restart");
+    }
+    Subscription::new(store.clone()).run(&mut svc, ctrl_c()).await
+}
+
 /// Improver until Ctrl+C: recover, then run requests as they arrive and evaluate
 /// triggers / schedule every few minutes.
 async fn run_improver(store: &EventStore, f: Factory, claude_bin: PathBuf, enabled: bool) -> Result<()> {
@@ -1336,20 +1429,22 @@ fn truncate(s: &str, max: usize) -> String {
 async fn run_projections(store: &EventStore) -> Result<()> {
     let pool = store.pool().clone();
     let sub = || Subscription::new(store.clone());
-    let (sa, sb, sc, sd, se) = (sub(), sub(), sub(), sub(), sub());
+    let (sa, sb, sc, sd, se, sf) = (sub(), sub(), sub(), sub(), sub(), sub());
     let mut tasks = TasksProjection::new(pool.clone());
     let mut sessions = SessionFactsProjection::new(pool.clone());
     let mut scores = ScoreResultsProjection::new(pool.clone());
     let mut proposals = ProposalsProjection::new(pool.clone());
-    let mut benchmarks = BenchmarksProjection::new(pool);
-    let (a, b, c, d, e) = tokio::join!(
+    let mut benchmarks = BenchmarksProjection::new(pool.clone());
+    let mut threads = wh_metrics::assistant::AssistantThreadsProjection::new(pool);
+    let (a, b, c, d, e, f) = tokio::join!(
         sa.run(&mut tasks, ctrl_c()),
         sb.run(&mut sessions, ctrl_c()),
         sc.run(&mut scores, ctrl_c()),
         sd.run(&mut proposals, ctrl_c()),
-        se.run(&mut benchmarks, ctrl_c())
+        se.run(&mut benchmarks, ctrl_c()),
+        sf.run(&mut threads, ctrl_c())
     );
-    a.and(b).and(c).and(d).and(e)
+    a.and(b).and(c).and(d).and(e).and(f)
 }
 
 /// `wh task answer` arguments → one `Answer` per pending question. Pure.
@@ -1423,7 +1518,10 @@ async fn show_task(store: &EventStore, task: TaskId) -> Result<()> {
     }
     for e in store.read_stream(&task.stream_id()).await? {
         let detail = match e.decode::<TaskEvent>()? {
-            TaskEvent::StageEntered { stage, feedback } => {
+            TaskEvent::StageEntered { stage, continuation: true, .. } => {
+                format!("{stage} (restarted: paused session lost)")
+            }
+            TaskEvent::StageEntered { stage, feedback, .. } => {
                 format!("{stage}{}", feedback.map(|f| format!(" (rework: {})", first_line(&f))).unwrap_or_default())
             }
             TaskEvent::StageExited { stage, outcome, summary, .. } => format!(
@@ -1532,6 +1630,7 @@ async fn run_agent(store: &EventStore, a: RunArgs) -> Result<()> {
         verdict_required: false,
         task_expected_version: None,
         feedback: None,
+        continuation: false,
         factory_version: None,
         benchmark: None,
         sandbox: if a.docker {
@@ -1552,6 +1651,7 @@ async fn run_agent(store: &EventStore, a: RunArgs) -> Result<()> {
             Signal::ToolCalled { tool, ok, duration_ms } => {
                 println!("  {} {tool} ({})", if *ok { "✓" } else { "✗" }, fmt_ms(*duration_ms as f64))
             }
+            Signal::Message(_) => {}
         })
         .await?;
     wh_metrics::catch_up_all(store).await?;

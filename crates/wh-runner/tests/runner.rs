@@ -65,6 +65,7 @@ fn spec(repo: &Path, task: TaskId, base_ref: &str) -> RunSpec {
         verdict_required: false,
         task_expected_version: None,
         feedback: None,
+        continuation: false,
         factory_version: None,
         benchmark: None,
         sandbox: Default::default(),

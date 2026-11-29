@@ -88,6 +88,10 @@ pub enum TaskEvent {
         /// Present when the stage is re-run to address review / gate feedback.
         #[serde(default)]
         feedback: Option<String>,
+        /// The same stage run restarted in a new session because its paused session
+        /// was lost: the question count and dialogue carry over, nothing is reworked.
+        #[serde(default)]
+        continuation: bool,
     },
     StageExited {
         stage: String,
@@ -434,11 +438,15 @@ pub struct TaskState {
     /// The paused stage has its answers and still has to be resumed: set by
     /// `UserAnswered`, so that later events (a PR poll, a move) do not hide it.
     pub resume_pending: bool,
-    /// `AgentAsked` events since the latest `StageEntered` (limited by `max_questions`).
+    /// Feedback of the latest `StageEntered`.
+    pub stage_feedback: Option<String>,
+    /// The latest `StageEntered` was a continuation (the stage was already restarted).
+    pub continued: bool,
+    /// `AgentAsked` events of this stage run (limited by `max_questions`).
     pub question_rounds: u32,
     /// Set by `AgentAsked` until the stage exits or is entered anew (kept while blocked).
     pub paused: Option<Pause>,
-    /// Questions answered since the latest `StageEntered` (kept while blocked).
+    /// Questions answered in this stage run (kept while blocked).
     pub dialogue: Vec<Exchange>,
     pub results: Vec<StageResult>,
     /// Stages re-run because of feedback (review reject, gate reject, resume comment).
@@ -489,16 +497,20 @@ impl TaskState {
                 self.parent = *parent;
                 return;
             }
-            TaskEvent::StageEntered { stage, feedback } => {
+            TaskEvent::StageEntered { stage, feedback, continuation } => {
                 self.pr_feedback.clear();
-                self.question_rounds = 0;
                 self.paused = None;
-                self.dialogue.clear();
-                // After the conflict gate (or a failed merge) the status is no longer `Shipped`.
-                if self.status == TaskStatus::Shipped || self.conflict.is_some() {
-                    self.pr_rework_loops += 1;
-                } else if feedback.is_some() {
-                    self.rework_loops += 1;
+                self.stage_feedback = feedback.clone();
+                self.continued = *continuation;
+                if !continuation {
+                    self.question_rounds = 0;
+                    self.dialogue.clear();
+                    // After the conflict gate (or a failed merge) the status is no longer `Shipped`.
+                    if self.status == TaskStatus::Shipped || self.conflict.is_some() {
+                        self.pr_rework_loops += 1;
+                    } else if feedback.is_some() {
+                        self.rework_loops += 1;
+                    }
                 }
                 self.status = TaskStatus::Running { stage: stage.clone() };
             }
@@ -666,7 +678,7 @@ mod tests {
 
     #[test]
     fn payload_tag_matches_event_type() {
-        let e = TaskEvent::StageEntered { stage: "spec".into(), feedback: None };
+        let e = TaskEvent::StageEntered { stage: "spec".into(), feedback: None, continuation: false };
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!(v["type"], e.event_type());
         assert_eq!(serde_json::from_value::<TaskEvent>(v).unwrap(), e);
@@ -685,9 +697,9 @@ mod tests {
     fn fold_tracks_status_and_rework() {
         let s = TaskState::fold([
             (1, TaskEvent::TaskCreated { title: "t".into(), body: None, source: TaskSource::Cli, factory: Some("f".into()), benchmark: None, external_ref: None, parent: None, draft: false, autopilot: false }),
-            (2, TaskEvent::StageEntered { stage: "impl".into(), feedback: None }),
+            (2, TaskEvent::StageEntered { stage: "impl".into(), feedback: None, continuation: false }),
             (3, TaskEvent::StageExited { stage: "impl".into(), outcome: StageOutcome::Succeeded, summary: None, session: None }),
-            (4, TaskEvent::StageEntered { stage: "impl".into(), feedback: Some("fix".into()) }),
+            (4, TaskEvent::StageEntered { stage: "impl".into(), feedback: Some("fix".into()), continuation: false }),
         ]);
         assert_eq!((s.version, s.rework_loops), (4, 1));
         assert_eq!(s.status, TaskStatus::Running { stage: "impl".into() });
@@ -718,7 +730,7 @@ mod tests {
         assert_eq!(s.pr_feedback.len(), 1, "only changes requested on the current push");
         s.apply(5, checks("c1"));
         assert_eq!(s.pr_feedback.len(), 2);
-        s.apply(6, TaskEvent::StageEntered { stage: "impl".into(), feedback: Some("x".into()) });
+        s.apply(6, TaskEvent::StageEntered { stage: "impl".into(), feedback: Some("x".into()), continuation: false });
         assert_eq!((s.pr_rework_loops, s.rework_loops, s.pr_feedback.len()), (1, 0, 0));
         s.apply(7, review(CHANGES_REQUESTED)); // during the rework: ignored
         s.apply(8, shipped("c2"));
@@ -739,7 +751,7 @@ mod tests {
             created: true,
         };
         let conflicted = |commit: &str| TaskEvent::PrConflicted { base: "main".into(), commit: commit.into() };
-        let entered = || TaskEvent::StageEntered { stage: "impl".into(), feedback: Some("merge".into()) };
+        let entered = || TaskEvent::StageEntered { stage: "impl".into(), feedback: Some("merge".into()), continuation: false };
         let exited = |outcome| TaskEvent::StageExited { stage: "impl".into(), outcome, summary: None, session: None };
 
         let mut s = TaskState::fold([(1, shipped.clone()), (2, conflicted("old"))]);
@@ -865,7 +877,7 @@ mod tests {
 
     #[test]
     fn question_fold_waits_then_runs_again() {
-        let entered = || TaskEvent::StageEntered { stage: "impl".into(), feedback: None };
+        let entered = || TaskEvent::StageEntered { stage: "impl".into(), feedback: None, continuation: false };
         let mut s = TaskState::fold([(1, entered())]);
         s.apply(2, asked());
         assert_eq!(s.status, TaskStatus::AwaitingInput { stage: "impl".into() });
@@ -892,7 +904,7 @@ mod tests {
 
     #[test]
     fn question_pause_and_dialogue_follow_the_stage() {
-        let entered = || TaskEvent::StageEntered { stage: "impl".into(), feedback: None };
+        let entered = || TaskEvent::StageEntered { stage: "impl".into(), feedback: None, continuation: false };
         let resumed = || TaskEvent::StageResumed { stage: "impl".into() };
         let mut s = TaskState::fold([(1, entered()), (2, asked()), (3, answered()), (4, resumed())]);
         assert_eq!(s.status, TaskStatus::Running { stage: "impl".into() });
@@ -915,6 +927,29 @@ mod tests {
         let outcome = StageOutcome::Succeeded;
         s.apply(12, TaskEvent::StageExited { stage: "impl".into(), outcome, summary: None, session: None });
         assert_eq!((&s.paused, s.dialogue.len()), (&None, 1));
+    }
+
+    #[test]
+    fn continuation_keeps_the_dialogue_and_counts_no_rework() {
+        let entered = |continuation| TaskEvent::StageEntered {
+            stage: "impl".into(),
+            feedback: Some("fix".into()),
+            continuation,
+        };
+        let mut s = TaskState::fold([(1, entered(false)), (2, asked()), (3, answered())]);
+        s.apply(4, TaskEvent::StageResumed { stage: "impl".into() });
+        s.apply(5, entered(true));
+        assert_eq!((s.question_rounds, s.dialogue.len(), s.rework_loops, s.pr_rework_loops), (1, 1, 1, 0));
+        assert_eq!((s.continued, s.stage_feedback.as_deref(), &s.paused), (true, Some("fix"), &None));
+        s.conflict = Some(Conflict { base: "main".into(), commit: "c".into(), decision: None });
+        s.apply(6, entered(true));
+        assert_eq!((s.rework_loops, s.pr_rework_loops), (1, 0));
+        s.conflict = None;
+        s.apply(7, entered(false));
+        assert_eq!((s.continued, s.question_rounds, s.dialogue.len()), (false, 0, 0));
+
+        let v = serde_json::json!({"type": "StageEntered", "stage": "impl"});
+        assert!(matches!(serde_json::from_value(v).unwrap(), TaskEvent::StageEntered { continuation: false, .. }));
     }
 
     #[test]

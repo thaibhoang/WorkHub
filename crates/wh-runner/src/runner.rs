@@ -63,6 +63,8 @@ pub struct RunSpec {
     pub task_expected_version: Option<i64>,
     /// Feedback being addressed (rework); recorded on `StageEntered`.
     pub feedback: Option<String>,
+    /// Recorded on `StageEntered`: restarts a stage whose paused session was lost.
+    pub continuation: bool,
     /// Stamped on every event's metadata.
     pub factory_version: Option<String>,
     /// Benchmark run the session belongs to (recorded on `AgentDispatched`).
@@ -159,7 +161,11 @@ impl<R: AgentRuntime> Runner<R> {
             let mut rec = Recorder::new(&self.store, session_id, spec.task_id, spec.factory_version.clone());
             if attempt == 1 {
                 let expected = spec.task_expected_version.map_or(ExpectedVersion::Any, ExpectedVersion::Exact);
-                let entered = TaskEvent::StageEntered { stage: spec.stage.clone(), feedback: spec.feedback.clone() };
+                let entered = TaskEvent::StageEntered {
+                    stage: spec.stage.clone(),
+                    feedback: spec.feedback.clone(),
+                    continuation: spec.continuation,
+                };
                 rec.task(entered, expected).await?;
             }
             let (report, end) = self.attempt(&spec, &mut rec, attempt, retry_of, &mut on_signal).await?;
@@ -368,6 +374,8 @@ impl<R: AgentRuntime> Runner<R> {
             container,
             env: spec.env.clone(),
             session: mode,
+            mcp_config: None,
+            append_system_prompt: None,
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -555,6 +563,8 @@ impl<'a> Recorder<'a> {
         self.session(match sig {
             Signal::Ready { runtime_session_id, model } => SessionEvent::AgentRuntimeReady { runtime_session_id, model },
             Signal::ToolCalled { tool, ok, duration_ms } => SessionEvent::AgentToolCalled { tool, ok, duration_ms },
+            // The transcript file keeps the conversation; the event log does not.
+            Signal::Message(_) => return Ok(()),
         })
         .await
     }

@@ -224,7 +224,7 @@ impl<R: AgentRuntime + 'static> Foreman<R> {
             task_id: task,
             agent: agent.name.clone(),
             stage: stage.id.clone(),
-            prompt: build_prompt(agent, stage, state, feedback.as_deref()),
+            prompt: build_prompt(agent, stage, state, feedback.as_deref(), &[]),
             repo: bench.and_then(|b| b.repo.clone()).map_or_else(|| f.repo.clone(), Into::into),
             base_ref: bench.and_then(|b| b.base_ref.clone()).unwrap_or_else(|| f.base_ref.clone()),
             model: agent.model.clone(),
@@ -242,6 +242,7 @@ impl<R: AgentRuntime + 'static> Foreman<R> {
             verdict_required: stage.requires_verdict(),
             task_expected_version: Some(state.version),
             feedback,
+            continuation: false,
             factory_version: Some(f.version.clone()),
             benchmark: bench.map(|b| b.run),
             sandbox: agent.sandbox.clone(),
@@ -250,6 +251,20 @@ impl<R: AgentRuntime + 'static> Foreman<R> {
             // A new stage run has asked nothing yet; `resume_stage` applies the limit.
             pause_on_question: self.pause,
         }
+    }
+
+    /// The spec that runs a paused `stage` again from scratch, should its session turn
+    /// out to be lost: same feedback and merge, plus what was already answered.
+    fn restart_spec(&self, task: TaskId, state: &TaskState, stage_id: &str) -> RunSpec {
+        let mut spec = self.run_spec(task, state, stage_id, state.stage_feedback.clone());
+        let stage = self.factory.stage(stage_id).expect("decide only returns known stages");
+        let agent = self.factory.agent(stage);
+        spec.prompt = build_prompt(agent, stage, state, state.stage_feedback.as_deref(), &state.dialogue);
+        spec.continuation = true;
+        if let (Some(g), Some(c)) = (&self.factory.github, &state.conflict) {
+            spec.merge = Some(Merge { remote: g.remote.clone(), base: c.base.clone() });
+        }
+        spec
     }
 
     /// `leftover` is the home session of an earlier paused run of this task: its
@@ -321,6 +336,9 @@ impl<R: AgentRuntime + 'static> Foreman<R> {
             };
             Some((paused, format_answers(&exchange.questions, &exchange.answers)))
         });
+        let mut restart = self.restart_spec(task, state, &stage);
+        restart.pause_on_question = spec.pause_on_question;
+        let continued = state.continued;
         let runner = self.runner.clone();
         let (store, factory, admin) = (self.store.clone(), self.factory.clone(), self.task_db_admin.clone());
         let meta = self.meta(task, None);
@@ -330,9 +348,23 @@ impl<R: AgentRuntime + 'static> Foreman<R> {
                 prepare_env(&store, &factory, admin.as_deref(), &mut spec)
                     .await
                     .map_err(|e| format!("task database: {e:#}"))?;
+                let (repo, home) = (spec.repo.clone(), paused.home_session);
                 match runner.resume(spec, &paused, &answer, |_| {}).await {
                     Ok(Resumed::Ran(r)) => Ok(r.paused),
-                    Ok(Resumed::Lost { reason, .. }) => Err(reason),
+                    Ok(Resumed::Lost { reason, .. }) => {
+                        // Uncommitted work is lost; the task branch must be free again.
+                        if let Err(e) = runner.discard(&repo, home).await {
+                            tracing::warn!(%task, stage, "discard the paused worktree of {home}: {e:#}");
+                        }
+                        if continued {
+                            return Err(format!("lost again after the stage was already restarted: {reason}"));
+                        }
+                        tracing::warn!(%task, stage, reason, "paused session lost; restarting the stage");
+                        prepare_env(&store, &factory, admin.as_deref(), &mut restart)
+                            .await
+                            .map_err(|e| format!("task database: {e:#}"))?;
+                        run_restart(&store, &runner, restart).await.map_err(|e| format!("restart failed: {e:#}"))
+                    }
                     Err(e) => Err(format!("{e:#}")),
                 }
             }
@@ -411,6 +443,27 @@ async fn append_while_running(
             Ok(_) => return Ok(()),
             Err(StoreError::Conflict { .. }) => continue,
             Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Run the restart of a lost stage, only while the task still runs it. Retried when
+/// another event (a move, a poll) got in before `StageEntered`.
+async fn run_restart<R: AgentRuntime>(
+    store: &EventStore,
+    runner: &Runner<R>,
+    mut spec: RunSpec,
+) -> anyhow::Result<Option<Paused>> {
+    loop {
+        let state = load_state(store, spec.task_id).await?;
+        if !matches!(&state.status, TaskStatus::Running { stage } if *stage == spec.stage) {
+            return Ok(None);
+        }
+        spec.task_expected_version = Some(state.version);
+        match runner.run(spec.clone(), |_| {}).await {
+            Ok(r) => return Ok(r.paused),
+            Err(e) if is_conflict(&e) => continue,
+            Err(e) => return Err(e),
         }
     }
 }
