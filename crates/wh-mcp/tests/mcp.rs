@@ -44,6 +44,7 @@ async fn connect(pool: &PgPool) -> (Client, EventStore) {
         auth: AuthConfig::acting_as("thai", Some("mcp".into())),
         self_update: Default::default(),
         assistant: false,
+        assistant_hub: Default::default(),
     };
     let server = WorkHub::new(state, Confirmer::new("test"));
     let (a, b) = tokio::io::duplex(1 << 20);

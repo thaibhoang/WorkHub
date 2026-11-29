@@ -46,6 +46,9 @@ impl ClaudeCode {
         for s in ["--output-format", "stream-json", "--verbose"] {
             push(s);
         }
+        if req.partial_messages {
+            push("--include-partial-messages");
+        }
         match &req.session {
             SessionMode::Ephemeral => push("--no-session-persistence"),
             SessionMode::Persist => {}
@@ -198,7 +201,10 @@ impl AgentRuntime for ClaudeCode {
         let read = async {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(f) = transcript.as_mut() {
+                // Partial messages are left out: the whole message follows.
+                if let Some(f) = transcript.as_mut()
+                    && !is_stream_event(&line)
+                {
                     let _ = f.write_all(line.as_bytes()).await;
                     let _ = f.write_all(b"\n").await;
                 }
@@ -323,6 +329,7 @@ impl StreamParser {
                 }
             }
             Some("result") => self.result = Some(v),
+            Some("stream_event") => out.extend(text_delta(&v)),
             _ => {}
         }
         out
@@ -365,6 +372,23 @@ impl StreamParser {
             summary,
         })
     }
+}
+
+/// Whether a `stream-json` line is a partial-message event.
+fn is_stream_event(line: &str) -> bool {
+    // The substring test spares parsing every other line twice.
+    line.contains("\"stream_event\"") && serde_json::from_str::<Value>(line).is_ok_and(|v| v["type"] == "stream_event")
+}
+
+/// The signal of a `stream_event` line: top-level text only (no thinking, tool
+/// input or subagent output).
+fn text_delta(v: &Value) -> Option<Signal> {
+    let event = &v["event"];
+    if !v["parent_tool_use_id"].is_null() || event["type"] != "content_block_delta" || event["delta"]["type"] != "text_delta" {
+        return None;
+    }
+    let text = event["delta"]["text"].as_str().filter(|t| !t.is_empty())?;
+    Some(Signal::TextDelta { index: event["index"].as_u64()?, text: text.to_owned() })
 }
 
 fn content_blocks<'a>(v: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
@@ -411,6 +435,7 @@ mod tests {
             session: SessionMode::Ephemeral,
             mcp_config: None,
             append_system_prompt: None,
+            partial_messages: false,
         };
         let cc = ClaudeCode::new("claude");
         let has_env = |cmd: &Command| {
@@ -460,6 +485,7 @@ mod tests {
             session: SessionMode::Ephemeral,
             mcp_config: None,
             append_system_prompt: None,
+            partial_messages: false,
         };
         let cc = ClaudeCode::new("claude");
         // `Some(None)` = removed from the inherited environment, `None` = inherited as is.
@@ -588,6 +614,7 @@ mod tests {
                 session,
                 mcp_config: None,
                 append_system_prompt: None,
+                partial_messages: false,
             };
             ClaudeCode::args(&req).iter().map(|a| a.to_string_lossy().into_owned()).collect()
         };
@@ -604,6 +631,71 @@ mod tests {
         assert!(!resume.iter().any(|a| a == EPHEMERAL));
         let others: Vec<_> = resume.iter().filter(|a| *a != "--resume" && *a != "abc").collect();
         assert_eq!(others, persist.iter().collect::<Vec<_>>(), "other flags are unchanged");
+    }
+
+    const DELTA: &str = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" Hi"}},"parent_tool_use_id":null}"#;
+
+    fn partial_request(dir: &Path, partial_messages: bool) -> AgentRequest {
+        AgentRequest {
+            prompt: "p".into(),
+            workdir: dir.to_owned(),
+            transcript_path: dir.join("t.jsonl"),
+            model: None,
+            budget_usd: None,
+            permission_mode: None,
+            allowed_tools: vec![],
+            with_user_mcp: false,
+            timeout: Duration::from_secs(10),
+            tools: None,
+            container: None,
+            env: BTreeMap::new(),
+            session: SessionMode::Ephemeral,
+            mcp_config: None,
+            append_system_prompt: None,
+            partial_messages,
+        }
+    }
+
+    #[test]
+    fn partial_messages_flag_only_when_asked() {
+        let has = |partial| {
+            ClaudeCode::args(&partial_request(Path::new("/w"), partial)).iter().any(|a| a == "--include-partial-messages")
+        };
+        assert!(has(true));
+        assert!(!has(false));
+    }
+
+    #[test]
+    fn partial_text_delta_is_the_only_stream_event_signalled() {
+        let mut p = StreamParser::default();
+        assert_eq!(p.feed(DELTA), vec![Signal::TextDelta { index: 1, text: " Hi".into() }]);
+        for line in [
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{}},"parent_tool_use_id":null}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sub"}},"parent_tool_use_id":"t1"}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}}"#,
+        ] {
+            assert!(p.feed(line).is_empty(), "{line}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn partial_lines_stay_out_of_the_transcript() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("claude.sh");
+        let result = STREAM[4];
+        std::fs::write(&script, format!("#!/bin/sh\ncat <<'EOF'\n{DELTA}\n{result}\nEOF\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let req = partial_request(dir.path(), true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let o = ClaudeCode::new(&script).run(&req, tx).await;
+        assert_eq!(o.status, OutcomeStatus::Succeeded, "{o:?}");
+        assert_eq!(rx.recv().await, Some(Signal::TextDelta { index: 1, text: " Hi".into() }));
+        assert_eq!(std::fs::read_to_string(&req.transcript_path).unwrap(), format!("{result}\n"));
     }
 
     #[test]
@@ -624,6 +716,7 @@ mod tests {
             session: SessionMode::Persist,
             mcp_config: Some("/d/mcp.json".into()),
             append_system_prompt: Some("Be the assistant.".into()),
+            partial_messages: false,
         };
         let a: Vec<String> = ClaudeCode::args(&req).iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(a.windows(2).any(|w| w == ["--mcp-config", "/d/mcp.json"]), "{a:?}");

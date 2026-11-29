@@ -53,6 +53,8 @@ pub struct AppState {
     pub self_update: system::SelfUpdate,
     /// An assistant service runs in this process and answers chat messages.
     pub assistant: bool,
+    /// Where that service publishes the text being written (shared with it).
+    pub assistant_hub: wh_assistant::Hub,
 }
 
 impl AppState {
@@ -103,6 +105,7 @@ pub fn api(state: AppState) -> Router {
         .route("/assistant/threads/{id}", get(assistant::get))
         .route("/assistant/threads/{id}/messages", post(assistant::post_message))
         .route("/assistant/threads/{id}/stop", post(assistant::stop))
+        .route("/assistant/threads/{id}/stream", get(assistant::stream))
         .route("/assistant/threads/{id}/archive", post(assistant::archive))
         .route("/events", get(list_events))
         .route("/events/stream", get(stream_events))

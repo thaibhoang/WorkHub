@@ -29,7 +29,7 @@ fn factory() -> Factory {
 
 fn app(pool: &PgPool, factory: Option<Factory>) -> (Router, EventStore) {
     let store = EventStore::new(pool.clone());
-    let state = AppState { store: store.clone(), factory: factory.map(Arc::new), live: Live::detached(0), bench_dir: PathBuf::from("benchmarks"), auth: Default::default(), self_update: Default::default(), assistant: false };
+    let state = AppState { store: store.clone(), factory: factory.map(Arc::new), live: Live::detached(0), bench_dir: PathBuf::from("benchmarks"), auth: Default::default(), self_update: Default::default(), assistant: false, assistant_hub: Default::default() };
     (wh_api::app(state, None), store)
 }
 
@@ -868,7 +868,7 @@ async fn benchmark_suites_queue_and_runs(pool: PgPool) {
     .unwrap();
     std::fs::write(dir.path().join("broken.yaml"), "name: broken\n").unwrap();
     let store = EventStore::new(pool.clone());
-    let state = AppState { store: store.clone(), factory: None, live: Live::detached(0), bench_dir: dir.path().to_owned(), auth: Default::default(), self_update: Default::default(), assistant: false };
+    let state = AppState { store: store.clone(), factory: None, live: Live::detached(0), bench_dir: dir.path().to_owned(), auth: Default::default(), self_update: Default::default(), assistant: false, assistant_hub: Default::default() };
     let app = wh_api::app(state, None);
 
     let (st, suites) = call(&app, "GET", "/api/benchmarks/suites", None).await;
@@ -913,6 +913,7 @@ fn auth_app(pool: &PgPool) -> (Router, EventStore) {
         auth: wh_api::auth::AuthConfig::new(true, Some("https://wh.example.com".into()), true),
         self_update: Default::default(),
         assistant: false,
+        assistant_hub: Default::default(),
     };
     (wh_api::app(state, None), store)
 }
@@ -1127,7 +1128,7 @@ async fn the_ui_is_revalidated_but_hashed_assets_are_cached(pool: PgPool) {
     std::fs::write(dir.join("index.html"), "<html></html>").unwrap();
     std::fs::write(dir.join("assets/index-abc.js"), "1").unwrap();
     let store = EventStore::new(pool.clone());
-    let state = AppState { store, factory: None, live: Live::detached(0), bench_dir: PathBuf::from("benchmarks"), auth: Default::default(), self_update: Default::default(), assistant: false };
+    let state = AppState { store, factory: None, live: Live::detached(0), bench_dir: PathBuf::from("benchmarks"), auth: Default::default(), self_update: Default::default(), assistant: false, assistant_hub: Default::default() };
     let app = wh_api::app(state, Some(dir.clone()));
     let cache = |uri: &'static str| {
         let app = app.clone();
@@ -1169,6 +1170,7 @@ async fn assistant_threads_belong_to_their_user(pool: PgPool) {
         auth: wh_api::auth::AuthConfig::acting_as(user, None),
         self_update: Default::default(),
         assistant,
+        assistant_hub: Default::default(),
     };
     let thai = wh_api::app(state("thai", true), None);
     let eve = wh_api::app(state("eve", true), None);

@@ -2547,6 +2547,7 @@ dependencies = [
  "wh-github",
  "wh-improver",
  "wh-metrics",
+ "wh-runner",
 ]
 
 [[package]]

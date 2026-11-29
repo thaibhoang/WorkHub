@@ -276,6 +276,7 @@ async fn smoke_session(d: &DockerSandbox) -> Result<()> {
         session: SessionMode::Ephemeral,
         mcp_config: None,
         append_system_prompt: None,
+        partial_messages: false,
     };
     println!("smoke: running Claude Code (Haiku) in {} ...", d.image);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
