@@ -31,6 +31,12 @@ const DEFAULT_MAX_OPEN_PROPOSALS: u32 = 3;
 const DEFAULT_AUTOPILOT_MODEL: &str = "claude-sonnet-5-5";
 const DEFAULT_AUTOPILOT_BUDGET_USD: f64 = 0.5;
 const DEFAULT_AUTOPILOT_TIMEOUT_MIN: u64 = 10;
+const DEFAULT_ORCHESTRATOR_BUDGET_USD: f64 = 1.0;
+const DEFAULT_ORCHESTRATOR_TIMEOUT_MIN: u64 = 15;
+const DEFAULT_ORCHESTRATOR_MAX_ROUNDS: u32 = 40;
+const DEFAULT_ORCHESTRATOR_MAX_SUBTASKS: u32 = 15;
+const DEFAULT_ORCHESTRATOR_MAX_RESUMES: u32 = 2;
+const DEFAULT_ORCHESTRATOR_MAX_RUNNING: u32 = 2;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +57,23 @@ struct FactoryFile {
     github: Option<GithubFile>,
     task_database: Option<TaskDatabase>,
     autopilot: Option<AutopilotFile>,
+    orchestrator: Option<OrchestratorFile>,
+}
+
+/// `orchestrator:`: the agent that drives orchestrated tasks (plans, creates and
+/// starts their subtasks). Optional; every field has a default.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrchestratorFile {
+    /// Extra policy for the orchestrator (markdown, relative to the factory file).
+    prompt: Option<PathBuf>,
+    model: Option<String>,
+    budget_usd: Option<f64>,
+    timeout_min: Option<u64>,
+    max_rounds: Option<u32>,
+    max_subtasks: Option<u32>,
+    max_resumes: Option<u32>,
+    max_running: Option<u32>,
 }
 
 /// `autopilot:`: the agent that decides gates and answers questions for tasks
@@ -90,6 +113,11 @@ struct GithubFile {
     conflict_gate: Option<String>,
     rework_stage: Option<String>,
     issues: Option<IssuesFile>,
+    #[serde(default)]
+    auto_merge: bool,
+    merge_method: Option<String>,
+    #[serde(default)]
+    restart_on_merge: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -447,6 +475,14 @@ pub struct Github {
     pub rework_stage: String,
     /// Create tasks from open issues carrying this label.
     pub issues: Option<Issues>,
+    /// Merge the PR of an autopilot task by itself once its checks pass (and it has
+    /// no requested changes or conflict), instead of waiting for a human.
+    pub auto_merge: bool,
+    /// `merge` | `squash` | `rebase` (`gh pr merge --<method>`).
+    pub merge_method: String,
+    /// After a PR of this factory merges, a local `wh serve` running from the factory
+    /// repo updates itself (pull, build, migrate, drain, restart).
+    pub restart_on_merge: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -477,6 +513,26 @@ pub struct Factory {
     pub task_database: Option<TaskDatabase>,
     /// Always set (defaults when the file has no `autopilot:`).
     pub autopilot: Autopilot,
+    /// Always set (defaults when the file has no `orchestrator:`).
+    pub orchestrator: Orchestrator,
+}
+
+/// Settings of the orchestrator agent (see `orchestrator:` in factory.yaml).
+#[derive(Debug, Clone)]
+pub struct Orchestrator {
+    /// Factory-specific policy added to the orchestrator's prompt.
+    pub guidelines: Option<String>,
+    pub model: String,
+    pub budget_usd: f64,
+    pub timeout: Duration,
+    /// Decision rounds per orchestrated task before it is blocked for a human.
+    pub max_rounds: u32,
+    /// Subtasks the orchestrator may create per orchestrated task.
+    pub max_subtasks: u32,
+    /// Times the orchestrator may resume one blocked subtask.
+    pub max_resumes: u32,
+    /// Subtasks it may have running at once.
+    pub max_running: u32,
 }
 
 /// Settings of the autopilot agent (see `autopilot:` in factory.yaml).
@@ -694,6 +750,11 @@ impl Factory {
                     "stage id '{}' is reserved when `github:` is set",
                     wh_core::task::CONFLICT_STAGE
                 );
+                ensure!(
+                    !ids.contains(wh_core::task::MERGE_STAGE),
+                    "stage id '{}' is reserved when `github:` is set",
+                    wh_core::task::MERGE_STAGE
+                );
                 Some(Github {
                     repo: g.repo.clone(),
                     remote: g.remote.clone().unwrap_or_else(|| "origin".into()),
@@ -708,6 +769,16 @@ impl Factory {
                         label: i.label.clone().unwrap_or_else(|| DEFAULT_ISSUE_LABEL.into()),
                         comment: i.comment,
                     }),
+                    auto_merge: g.auto_merge,
+                    merge_method: {
+                        let m = g.merge_method.clone().unwrap_or_else(|| "merge".into());
+                        ensure!(
+                            matches!(m.as_str(), "merge" | "squash" | "rebase"),
+                            "github: merge_method must be merge, squash or rebase, got '{m}'"
+                        );
+                        m
+                    },
+                    restart_on_merge: g.restart_on_merge,
                 })
             }
         };
@@ -741,6 +812,41 @@ impl Factory {
             }
         };
 
+        let orchestrator = {
+            let o = file.orchestrator.as_ref();
+            let guidelines = match o.and_then(|a| a.prompt.as_ref()) {
+                None => None,
+                Some(p) => {
+                    let path = base.join(p);
+                    let text = std::fs::read_to_string(&path)
+                        .with_context(|| format!("orchestrator: read prompt {}", path.display()))?;
+                    hasher.update(b"orchestrator:");
+                    hasher.update(text.as_bytes());
+                    Some(text)
+                }
+            };
+            let budget_usd = o.and_then(|a| a.budget_usd).unwrap_or(DEFAULT_ORCHESTRATOR_BUDGET_USD);
+            ensure!(budget_usd > 0.0, "orchestrator: budget_usd must be > 0");
+            ensure!(o.and_then(|a| a.timeout_min) != Some(0), "orchestrator: timeout_min must be > 0");
+            ensure!(o.and_then(|a| a.max_rounds) != Some(0), "orchestrator: max_rounds must be > 0");
+            ensure!(o.and_then(|a| a.max_running) != Some(0), "orchestrator: max_running must be > 0");
+            Orchestrator {
+                guidelines,
+                model: o
+                    .and_then(|a| a.model.clone())
+                    .or_else(|| d.model.clone())
+                    .unwrap_or_else(|| DEFAULT_AUTOPILOT_MODEL.into()),
+                budget_usd,
+                timeout: Duration::from_secs(
+                    60 * o.and_then(|a| a.timeout_min).unwrap_or(DEFAULT_ORCHESTRATOR_TIMEOUT_MIN),
+                ),
+                max_rounds: o.and_then(|a| a.max_rounds).unwrap_or(DEFAULT_ORCHESTRATOR_MAX_ROUNDS),
+                max_subtasks: o.and_then(|a| a.max_subtasks).unwrap_or(DEFAULT_ORCHESTRATOR_MAX_SUBTASKS),
+                max_resumes: o.and_then(|a| a.max_resumes).unwrap_or(DEFAULT_ORCHESTRATOR_MAX_RESUMES),
+                max_running: o.and_then(|a| a.max_running).unwrap_or(DEFAULT_ORCHESTRATOR_MAX_RUNNING),
+            }
+        };
+
         let repo_path = base.join(&file.repo);
         let repo = std::fs::canonicalize(&repo_path)
             .with_context(|| format!("repo {} not found", repo_path.display()))?;
@@ -764,6 +870,7 @@ impl Factory {
             github,
             task_database: file.task_database,
             autopilot,
+            orchestrator,
         })
     }
 
@@ -908,6 +1015,34 @@ improvement:
             ("timeout_min must be > 0", "autopilot: { timeout_min: 0 }\n"),
             ("unknown field", "autopilot: { modle: x }\n"),
             ("read prompt", "autopilot: { prompt: missing.md }\n"),
+        ] {
+            let err = format!("{:#}", Factory::load(&write(dir.path(), &format!("{OK}{tail}"))).unwrap_err());
+            assert!(err.contains(needle), "expected '{needle}' in: {err}");
+        }
+    }
+
+    #[test]
+    fn orchestrator_and_auto_merge_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Factory::load(&write(dir.path(), OK)).unwrap();
+        let o = &base.orchestrator;
+        assert_eq!((o.max_rounds, o.max_subtasks, o.max_resumes, o.max_running), (40, 15, 2, 2));
+        assert!(o.guidelines.is_none());
+
+        std::fs::write(dir.path().join("orch.md"), "split by layer").unwrap();
+        let yaml = format!("{OK}orchestrator: {{ prompt: orch.md, model: claude-opus-5-5, max_running: 1 }}\ngithub: {{ auto_merge: true, merge_method: squash, restart_on_merge: true }}\n");
+        let f = Factory::load(&write(dir.path(), &yaml)).unwrap();
+        assert_eq!((f.orchestrator.model.as_str(), f.orchestrator.max_running), ("claude-opus-5-5", 1));
+        assert_eq!(f.orchestrator.guidelines.as_deref(), Some("split by layer"));
+        let g = f.github.unwrap();
+        assert!(g.auto_merge && g.restart_on_merge);
+        assert_eq!(g.merge_method, "squash");
+        assert_eq!(Factory::load(&write(dir.path(), &format!("{OK}github: {{}}\n"))).unwrap().github.unwrap().merge_method, "merge");
+
+        for (needle, tail) in [
+            ("merge_method must be", "github: { merge_method: ff }\n"),
+            ("max_rounds must be > 0", "orchestrator: { max_rounds: 0 }\n"),
+            ("unknown field", "orchestrator: { modle: x }\n"),
         ] {
             let err = format!("{:#}", Factory::load(&write(dir.path(), &format!("{OK}{tail}"))).unwrap_err());
             assert!(err.contains(needle), "expected '{needle}' in: {err}");

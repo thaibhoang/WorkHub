@@ -101,6 +101,27 @@ github:
   conflict_gate: conflict-review
   labels: [workhub]
   issues: { label: workhub, comment: true }
+  # Autopilot tasks (and every subtask an orchestrator starts) merge their own PR once
+  # CI passes, with no requested changes or conflict. Manual tasks still wait for a human.
+  auto_merge: true
+  merge_method: merge
+  # After a merge, a local `wh serve` running from this checkout pulls, rebuilds and
+  # restarts itself; the orchestrator starts the next subtask on the new server.
+  restart_on_merge: true
+
+# Orchestrated ("big") tasks: `wh task start <task> --orchestrate` or "Orchestrate" in
+# the UI. The orchestrator plans the subtasks (creating missing ones), starts them on
+# autopilot in dependency order (each branches from the latest origin/main), resumes or
+# replaces blocked ones and completes the task once everything is merged.
+orchestrator:
+  prompt: orchestrator/orchestrator.md
+  model: claude-opus-5-5
+  budget_usd: 1.5
+  timeout_min: 15
+  max_running: 2
+  max_subtasks: 15
+  max_resumes: 2
+  max_rounds: 40
 
 # Self-improvement (phase 5). The improver reads the metrics above, edits this
 # directory on a `wh/proposal/<id>` branch and waits for a human in the Inbox.

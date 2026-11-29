@@ -55,6 +55,19 @@ impl Worktree {
         Ok(Self { repo: repo.to_owned(), path: path.to_owned(), branch: branch.to_owned() })
     }
 
+    /// Whether `branch` exists in `repo`.
+    pub async fn branch_exists(repo: &Path, branch: &str) -> bool {
+        git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).await.is_ok()
+    }
+
+    /// Fetch `<remote> <base>` into its remote-tracking ref and return that ref
+    /// (`refs/remotes/<remote>/<base>`), to branch new work from the latest code.
+    pub async fn fetch_base(repo: &Path, remote: &str, base: &str) -> anyhow::Result<String> {
+        let tracking = format!("refs/remotes/{remote}/{base}");
+        git(repo, &["fetch", "--quiet", remote, &format!("+refs/heads/{base}:{tracking}")]).await?;
+        Ok(tracking)
+    }
+
     /// Reopen a worktree kept from an earlier session. Errors if the directory is
     /// gone or is not a worktree on `branch`.
     pub async fn open(repo: &Path, path: &Path, branch: &str) -> anyhow::Result<Self> {

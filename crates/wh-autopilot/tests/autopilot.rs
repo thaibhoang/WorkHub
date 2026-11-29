@@ -119,7 +119,7 @@ async fn task_at_stage(store: &EventStore, factory: Option<&str>, autopilot: boo
         autopilot: false,
     };
     append(store, task, created).await;
-    append(store, task, TaskEvent::TaskActivated { autopilot }).await;
+    append(store, task, TaskEvent::TaskActivated { autopilot, orchestrate: false }).await;
     append(store, task, TaskEvent::StageEntered { stage: "spec".into(), feedback: None, continuation: false }).await;
     let summary = Some("SPEC: a login form".into());
     append(store, task, TaskEvent::StageExited { stage: "spec".into(), outcome: StageOutcome::Succeeded, summary, session: None }).await;

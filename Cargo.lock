@@ -2615,6 +2615,7 @@ name = "wh-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "dotenvy",
  "libc",
@@ -2624,6 +2625,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tracing",
  "tracing-subscriber",
  "wh-api",
  "wh-assistant",
@@ -2637,6 +2639,7 @@ dependencies = [
  "wh-improver",
  "wh-mcp",
  "wh-metrics",
+ "wh-orchestrator",
  "wh-runner",
  "wh-scorer",
 ]
@@ -2778,6 +2781,24 @@ dependencies = [
  "uuid",
  "wh-core",
  "wh-eventstore",
+]
+
+[[package]]
+name = "wh-orchestrator"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wh-core",
+ "wh-eventstore",
+ "wh-factory",
+ "wh-metrics",
+ "wh-runner",
 ]
 
 [[package]]

@@ -44,6 +44,8 @@ pub struct TaskSummary {
     pub parent_id: Option<Uuid>,
     /// Gates and questions are decided by the autopilot agent.
     pub autopilot: bool,
+    /// Driven by the orchestrator (its subtasks) instead of the pipeline.
+    pub orchestrate: bool,
     /// Total time spent waiting for answers that were given (not task work).
     pub answer_wait_ms: i64,
     /// When the pending question was asked (only while `awaiting_input`).
@@ -54,7 +56,7 @@ const TASK_SUMMARY_SQL: &str = "SELECT t.task_id, t.title, t.source, t.factory, 
      t.rework_loops, t.gate_rejections, t.blocked_reason, t.created_at, t.updated_at, t.completed_at, \
      COALESCE(s.sessions, 0) AS sessions, COALESCE(s.cost_usd, 0) AS cost_usd, \
      t.benchmark_run, t.benchmark_case, t.external_ref, t.pr_url, t.pr_number, t.pr_state, t.shipped_at, \
-     t.first_review_at, t.merged_at, t.pr_reviews, t.changes_requested, t.ci_failures, t.pr_rework_loops, t.parent_id, t.autopilot, \
+     t.first_review_at, t.merged_at, t.pr_reviews, t.changes_requested, t.ci_failures, t.pr_rework_loops, t.parent_id, t.autopilot, t.orchestrate, \
      (extract(epoch FROM wh_answer_wait(t.task_id, '-infinity', 'infinity')) * 1000)::int8 AS answer_wait_ms, \
      CASE WHEN t.status = 'awaiting_input' THEN (SELECT q.asked_at FROM question_turns q \
        WHERE q.task_id = t.task_id AND q.answered_at IS NULL ORDER BY q.asked_seq DESC LIMIT 1) END AS waiting_since \

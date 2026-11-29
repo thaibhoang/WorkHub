@@ -183,7 +183,7 @@ pub async fn activate(store: &EventStore, actor: Actor, task: TaskId, subtree: b
     let mut started = Vec::new();
     match state.status {
         TaskStatus::Draft => {
-            let ev = TaskEvent::TaskActivated { autopilot: autopilot && state.factory.is_some() };
+            let ev = TaskEvent::TaskActivated { autopilot: autopilot && state.factory.is_some(), orchestrate: false };
             append(store, task, ExpectedVersion::Exact(state.version), actor.clone(), ev).await?;
             started.push(task);
         }
@@ -200,13 +200,32 @@ pub async fn activate(store: &EventStore, actor: Actor, task: TaskId, subtree: b
         for id in wh_metrics::queries::descendants(store.pool(), task.0).await?.into_iter().map(TaskId) {
             let s = load_task(store, id).await?;
             if s.status == TaskStatus::Draft {
-                let ev = TaskEvent::TaskActivated { autopilot: autopilot && s.factory.is_some() };
+                let ev = TaskEvent::TaskActivated { autopilot: autopilot && s.factory.is_some(), orchestrate: false };
                 append(store, id, ExpectedVersion::Exact(s.version), actor.clone(), ev).await?;
                 started.push(id);
             }
         }
     }
     Ok(started)
+}
+
+/// Start a draft task as an orchestrated task: it runs no pipeline of its own; the
+/// orchestrator agent plans its subtasks (creating missing ones) and starts them in
+/// dependency order in autopilot mode, then completes it. Its draft subtasks stay
+/// drafts until the orchestrator starts them.
+pub async fn orchestrate(store: &EventStore, actor: Actor, task: TaskId) -> Result<()> {
+    let state = load_task(store, task).await?;
+    if state.benchmark.is_some() {
+        return Err(CommandError::InvalidState("benchmark cases cannot be orchestrated".into()));
+    }
+    if state.status != TaskStatus::Draft {
+        return Err(CommandError::InvalidState(format!(
+            "only draft tasks can be started (task is {})",
+            status_name(&state.status)
+        )));
+    }
+    let ev = TaskEvent::TaskActivated { autopilot: true, orchestrate: true };
+    append(store, task, ExpectedVersion::Exact(state.version), actor, ev).await
 }
 
 /// Advisory lock key serializing tree moves (so two concurrent moves cannot

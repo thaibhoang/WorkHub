@@ -16,6 +16,10 @@ pub const SHIP_STAGE: &str = "ship";
 /// conflicts with its base branch.
 pub const CONFLICT_STAGE: &str = "conflict";
 
+/// Pseudo stage id of an automatic merge of the task's pull request (blocks name
+/// it when the merge fails; resuming it tries again).
+pub const MERGE_STAGE: &str = "merge";
+
 /// Reviewer / user recorded on the gate decisions and answers the autopilot makes.
 pub const AUTOPILOT_REVIEWER: &str = "autopilot";
 
@@ -28,6 +32,8 @@ pub enum TaskSource {
     Benchmark,
     /// Created from a labelled GitHub issue.
     Github,
+    /// Created by the orchestrator of its parent task.
+    Orchestrator,
 }
 
 impl TaskSource {
@@ -37,6 +43,7 @@ impl TaskSource {
             Self::Web => "web",
             Self::Benchmark => "benchmark",
             Self::Github => "github",
+            Self::Orchestrator => "orchestrator",
         }
     }
 }
@@ -77,6 +84,11 @@ pub enum TaskEvent {
         /// Run in autopilot mode (see `TaskCreated.autopilot`).
         #[serde(default)]
         autopilot: bool,
+        /// Orchestrated: the task runs no pipeline of its own. The orchestrator agent
+        /// plans its subtasks (creating missing ones), starts them in dependency order
+        /// in autopilot mode, and completes the task once they are done.
+        #[serde(default)]
+        orchestrate: bool,
     },
     /// The task was moved under another parent (None = top level). The command
     /// refuses a move that would make a task its own ancestor.
@@ -200,6 +212,28 @@ pub enum TaskEvent {
     PrClosed {
         #[serde(default)]
         closed_at: Option<DateTime<Utc>>,
+    },
+    /// One decision round of the orchestrator of this (orchestrated) task. Its cost and
+    /// transcript are on the `orchestrator-<id>` stream named by `run`.
+    OrchestratorStepped {
+        run: uuid::Uuid,
+        /// What the orchestrator did and why (for humans).
+        summary: String,
+        /// Its plan for the rounds to come: order and dependencies of the subtasks.
+        #[serde(default)]
+        plan: String,
+        #[serde(default)]
+        created: Vec<TaskId>,
+        #[serde(default)]
+        started: Vec<TaskId>,
+        #[serde(default)]
+        resumed: Vec<TaskId>,
+        #[serde(default)]
+        cancelled: Vec<TaskId>,
+        /// Head `global_seq` of the event log when the round read the state: triggers
+        /// up to here were seen by this round.
+        #[serde(default)]
+        seen: i64,
     },
 }
 
@@ -329,6 +363,7 @@ impl DomainEvent for TaskEvent {
             Self::PrConflicted { .. } => "PrConflicted",
             Self::PrMerged { .. } => "PrMerged",
             Self::PrClosed { .. } => "PrClosed",
+            Self::OrchestratorStepped { .. } => "OrchestratorStepped",
         }
     }
 }
@@ -433,6 +468,14 @@ pub struct TaskState {
     pub parent: Option<TaskId>,
     /// Gates and questions are decided by the autopilot agent (set when started).
     pub autopilot: bool,
+    /// Driven by the orchestrator instead of the pipeline (set when started).
+    pub orchestrate: bool,
+    /// `OrchestratorStepped` rounds so far, and the plan of the latest one.
+    pub orchestrator_rounds: u32,
+    pub orchestrator_plan: Option<String>,
+    /// Subtasks the orchestrator created, and how often it resumed each subtask.
+    pub orchestrator_created: u32,
+    pub orchestrator_resumes: std::collections::BTreeMap<TaskId, u32>,
     pub status: TaskStatus,
     /// The current gate already has a decision (only meaningful while `AwaitingGate`):
     /// the status stays until the foreman acts on it.
@@ -493,9 +536,22 @@ impl TaskState {
                 self.parent = *parent;
                 self.status = if *draft { TaskStatus::Draft } else { TaskStatus::Open };
             }
-            TaskEvent::TaskActivated { autopilot } => {
-                self.autopilot = *autopilot;
+            TaskEvent::TaskActivated { autopilot, orchestrate } => {
+                self.autopilot = *autopilot || *orchestrate;
+                self.orchestrate = *orchestrate;
                 self.status = TaskStatus::Open;
+            }
+            // Not a pipeline event: the foreman never acts on it.
+            TaskEvent::OrchestratorStepped { plan, created, resumed, .. } => {
+                self.orchestrator_rounds += 1;
+                self.orchestrator_created += created.len() as u32;
+                for t in resumed {
+                    *self.orchestrator_resumes.entry(*t).or_default() += 1;
+                }
+                if !plan.trim().is_empty() {
+                    self.orchestrator_plan = Some(plan.clone());
+                }
+                return;
             }
             TaskEvent::TaskMoved { parent } => {
                 self.parent = *parent;
@@ -805,13 +861,37 @@ mod tests {
         s.apply(2, TaskEvent::TaskMoved { parent: Some(parent) });
         assert_eq!((s.version, s.parent, s.status.clone()), (2, Some(parent), TaskStatus::Draft));
         assert!(matches!(s.last, Some(TaskEvent::TaskCreated { draft: true, .. })));
-        s.apply(3, TaskEvent::TaskActivated { autopilot: false });
+        s.apply(3, TaskEvent::TaskActivated { autopilot: false, orchestrate: false });
         assert_eq!(s.status, TaskStatus::Open);
         assert_eq!(TaskState::fold([(1, created(false))]).status, TaskStatus::Open);
 
         // Events written before drafts existed start right away.
         let v = serde_json::json!({"type": "TaskCreated", "title": "t", "body": null, "source": "cli"});
         assert!(matches!(serde_json::from_value(v).unwrap(), TaskEvent::TaskCreated { draft: false, parent: None, .. }));
+    }
+
+    #[test]
+    fn orchestration_is_folded_without_hiding_the_last_pipeline_event() {
+        let mut s = TaskState::fold([(1, TaskEvent::TaskActivated { autopilot: false, orchestrate: true })]);
+        assert!(s.orchestrate && s.autopilot, "orchestrated subtasks run in autopilot");
+        let (a, b) = (TaskId::new(), TaskId::new());
+        let step = |plan: &str, created: Vec<TaskId>, resumed: Vec<TaskId>| TaskEvent::OrchestratorStepped {
+            run: uuid::Uuid::nil(),
+            summary: "s".into(),
+            plan: plan.into(),
+            created,
+            started: vec![],
+            resumed,
+            cancelled: vec![],
+            seen: 0,
+        };
+        s.apply(2, step("a then b", vec![a, b], vec![]));
+        s.apply(3, step("", vec![], vec![a]));
+        s.apply(4, step("b", vec![], vec![a]));
+        assert_eq!((s.version, s.orchestrator_rounds, s.orchestrator_created), (4, 3, 2));
+        assert_eq!((s.orchestrator_plan.as_deref(), s.orchestrator_resumes.get(&a)), (Some("b"), Some(&2)));
+        assert!(matches!(s.last, Some(TaskEvent::TaskActivated { .. })));
+        assert_eq!(s.status, TaskStatus::Open);
     }
 
     #[test]
@@ -830,11 +910,11 @@ mod tests {
         assert!(TaskState::fold([(1, created(false, true))]).autopilot);
         let mut s = TaskState::fold([(1, created(true, false))]);
         assert!(!s.autopilot);
-        s.apply(2, TaskEvent::TaskActivated { autopilot: true });
+        s.apply(2, TaskEvent::TaskActivated { autopilot: true, orchestrate: false });
         assert!(s.autopilot);
         // Events written before autopilot existed decode as manual.
         let v = serde_json::json!({"type": "TaskActivated"});
-        assert_eq!(serde_json::from_value::<TaskEvent>(v).unwrap(), TaskEvent::TaskActivated { autopilot: false });
+        assert_eq!(serde_json::from_value::<TaskEvent>(v).unwrap(), TaskEvent::TaskActivated { autopilot: false, orchestrate: false });
     }
 
     #[test]

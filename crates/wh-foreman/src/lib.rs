@@ -248,6 +248,13 @@ impl<R: AgentRuntime + 'static> Foreman<R> {
             sandbox: agent.sandbox.clone(),
             env: agent.env.clone(),
             merge: None,
+            // New task branches start from the latest merged code on GitHub.
+            fetch_base: match &f.github {
+                Some(g) if bench.is_none() => {
+                    Some(Merge { remote: g.remote.clone(), base: g.base.clone().unwrap_or_else(|| f.base_ref.clone()) })
+                }
+                _ => None,
+            },
             // A new stage run has asked nothing yet; `resume_stage` applies the limit.
             pause_on_question: self.pause,
         }

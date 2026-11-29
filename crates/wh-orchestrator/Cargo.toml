@@ -1,0 +1,21 @@
+[package]
+name = "wh-orchestrator"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+wh-core.workspace = true
+wh-eventstore.workspace = true
+wh-factory.workspace = true
+wh-metrics.workspace = true
+wh-runner.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+sqlx.workspace = true
+tempfile = "3"

@@ -30,6 +30,7 @@ pub struct TaskRow {
     pub pr_state: Option<String>,
     pub parent_id: Option<Uuid>,
     pub autopilot: bool,
+    pub orchestrate: bool,
 }
 
 impl TasksProjection {
@@ -42,7 +43,7 @@ impl TasksProjection {
     pub async fn list(pool: &PgPool) -> anyhow::Result<Vec<TaskRow>> {
         Ok(sqlx::query_as(
             "SELECT task_id, title, source, factory, status, current_stage, rework_loops, gate_rejections, \
-             blocked_reason, created_at, updated_at, completed_at, pr_url, pr_state, parent_id, autopilot FROM tasks_view WHERE benchmark_run IS NULL \
+             blocked_reason, created_at, updated_at, completed_at, pr_url, pr_state, parent_id, autopilot, orchestrate FROM tasks_view WHERE benchmark_run IS NULL \
              ORDER BY created_at DESC",
         )
         .fetch_all(pool)
@@ -94,12 +95,13 @@ impl EventHandler for TasksProjection {
                 .execute(&self.pool)
                 .await?;
             }
-            TaskEvent::TaskActivated { autopilot } => {
-                sqlx::query(&Self::guarded("status = 'open', autopilot = $4"))
+            TaskEvent::TaskActivated { autopilot, orchestrate } => {
+                sqlx::query(&Self::guarded("status = 'open', autopilot = $4, orchestrate = $5"))
                     .bind(id)
                     .bind(ev.global_seq)
                     .bind(ev.meta.occurred_at)
-                    .bind(autopilot)
+                    .bind(autopilot || orchestrate)
+                    .bind(orchestrate)
                     .execute(&self.pool)
                     .await?;
             }
@@ -194,7 +196,9 @@ impl EventHandler for TasksProjection {
                     .execute(&self.pool)
                     .await?;
             }
-            TaskEvent::PrConflicted { .. } => self.exec(&Self::guarded("status = status"), id, ev).await?,
+            TaskEvent::PrConflicted { .. } | TaskEvent::OrchestratorStepped { .. } => {
+                self.exec(&Self::guarded("status = status"), id, ev).await?
+            }
             TaskEvent::PrMerged { merged_at, .. } => {
                 let at = merged_at.unwrap_or(ev.meta.occurred_at);
                 sqlx::query(&Self::guarded(

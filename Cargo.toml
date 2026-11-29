@@ -33,5 +33,6 @@ wh-improver = { path = "crates/wh-improver" }
 wh-bench = { path = "crates/wh-bench" }
 wh-github = { path = "crates/wh-github" }
 wh-autopilot = { path = "crates/wh-autopilot" }
+wh-orchestrator = { path = "crates/wh-orchestrator" }
 wh-mcp = { path = "crates/wh-mcp" }
 wh-assistant = { path = "crates/wh-assistant" }

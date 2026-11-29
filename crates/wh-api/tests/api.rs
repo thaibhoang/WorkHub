@@ -410,6 +410,36 @@ async fn drafts_start_on_demand_and_tasks_form_a_tree(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn orchestrate_is_chosen_when_starting_and_starts_only_the_task(pool: PgPool) {
+    let (app, _store) = app(&pool, Some(factory()));
+    let (st, _) = call(&app, "POST", "/api/tasks", Some(json!({"title": "x", "orchestrate": true}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "chosen when starting");
+    let (st, r) = call(&app, "POST", "/api/tasks", Some(json!({"title": "big now", "start": true, "orchestrate": true}))).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let now = r["task_id"].as_str().unwrap().to_owned();
+
+    let (_, r) = call(&app, "POST", "/api/tasks", Some(json!({"title": "big later"}))).await;
+    let later = r["task_id"].as_str().unwrap().to_owned();
+    let (_, r) = call(&app, "POST", "/api/tasks", Some(json!({"title": "step", "parent": later}))).await;
+    let step = r["task_id"].as_str().unwrap().to_owned();
+    let (st, _) = call(&app, "POST", &format!("/api/tasks/{later}/start"), Some(json!({"orchestrate": true, "subtree": true}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = call(&app, "POST", &format!("/api/tasks/{later}/start"), Some(json!({"orchestrate": true}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&app, "POST", &format!("/api/tasks/{later}/start"), Some(json!({"orchestrate": true}))).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "only drafts");
+
+    for t in [&now, &later] {
+        let (_, d) = call(&app, "GET", &format!("/api/tasks/{t}"), None).await;
+        assert_eq!(d["state"]["status"], "open", "{d}");
+        assert_eq!((d["state"]["orchestrate"].as_bool(), d["state"]["autopilot"].as_bool()), (Some(true), Some(true)));
+        assert_eq!(d["task"]["orchestrate"].as_bool(), Some(true));
+    }
+    let (_, d) = call(&app, "GET", &format!("/api/tasks/{step}"), None).await;
+    assert_eq!(d["state"]["status"], "draft", "the orchestrator starts subtasks, not the command");
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
 async fn autopilot_is_chosen_when_starting(pool: PgPool) {
     let (app, store) = app(&pool, Some(factory()));
     let (st, err) = call(&app, "POST", "/api/tasks", Some(json!({"title": "x", "autopilot": true}))).await;
