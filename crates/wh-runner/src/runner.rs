@@ -83,7 +83,7 @@ pub struct RunSpec {
 
 /// A stage waiting for the user: its worktree (and sandbox home) are kept, nothing
 /// is committed and there is no `StageExited`. Everything [`Runner::resume`] needs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Paused {
     /// The session that asked (the last turn).
     pub session: SessionId,
@@ -94,6 +94,16 @@ pub struct Paused {
     /// Paths of a merge's conflicts, checked for markers before committing.
     pub conflicts: Vec<String>,
     pub questions: Vec<Question>,
+    /// The conversation's cumulative cost after this turn (see [`turn_cost`]).
+    #[serde(default)]
+    pub cost_total_usd: f64,
+}
+
+/// A runtime reports the conversation's cumulative cost. Returns what this turn
+/// itself cost (never negative) and the total to carry on (never decreasing):
+/// a turn that reports no cost (timeout, lost session) records 0.
+fn turn_cost(reported: f64, prior: f64) -> (f64, f64) {
+    ((reported - prior).max(0.0), reported.max(prior))
 }
 
 /// Result of [`Runner::resume`].
@@ -232,6 +242,7 @@ impl<R: AgentRuntime> Runner<R> {
             attempt: 1,
             retry_of: None,
             resume_of: Some(paused.session),
+            prior_cost_usd: paused.cost_total_usd,
         };
         let (report, end) = self.turn(&spec, &mut rec, turn, Ok(worktree), &mut on_signal).await?;
         let (stage_outcome, paused) = match end {
@@ -285,6 +296,7 @@ impl<R: AgentRuntime> Runner<R> {
             attempt,
             retry_of,
             resume_of: None,
+            prior_cost_usd: 0.0,
         };
         self.turn(spec, s, turn, setup, on_signal).await
     }
@@ -300,7 +312,7 @@ impl<R: AgentRuntime> Runner<R> {
         on_signal: &mut (impl FnMut(&Signal) + Send),
     ) -> anyhow::Result<(SessionReport, End)> {
         let session_id = s.session_id;
-        let Turn { prompt, conflicts, home_session, mode, attempt, retry_of, resume_of } = turn;
+        let Turn { prompt, conflicts, home_session, mode, attempt, retry_of, resume_of, prior_cost_usd } = turn;
         let resuming = matches!(mode, SessionMode::Resume(_));
         s.session(SessionEvent::AgentDispatched {
             task_id: spec.task_id,
@@ -401,6 +413,9 @@ impl<R: AgentRuntime> Runner<R> {
             observe(&sig);
             s.signal(sig).await?;
         }
+        // Before anything records or reports it.
+        let (cost, cost_total_usd) = turn_cost(outcome.cost_usd, prior_cost_usd);
+        outcome.cost_usd = cost;
 
         // Asking comes before the marker check and the verdict: the work is unfinished.
         let questions = match (&outcome.status, outcome.summary.as_deref()) {
@@ -418,6 +433,7 @@ impl<R: AgentRuntime> Runner<R> {
                 branch: worktree.branch.clone(),
                 conflicts: conflicts.clone(),
                 questions,
+                cost_total_usd,
             }),
             _ => End::Finished,
         };
@@ -485,6 +501,8 @@ struct Turn {
     attempt: u32,
     retry_of: Option<SessionId>,
     resume_of: Option<SessionId>,
+    /// What the conversation had cost before this turn.
+    prior_cost_usd: f64,
 }
 
 /// How a turn left the stage.
@@ -633,5 +651,17 @@ fn stage_result(o: &Outcome, verdict_required: bool) -> (StageOutcome, Option<St
                 )),
             ),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turn_cost;
+
+    #[test]
+    fn turn_cost_subtracts_the_prior_total_and_never_goes_negative() {
+        assert_eq!(turn_cost(0.75, 0.5), (0.25, 0.75));
+        assert_eq!(turn_cost(0.5, 0.0), (0.5, 0.5));
+        assert_eq!(turn_cost(0.0, 0.5), (0.0, 0.5));
     }
 }

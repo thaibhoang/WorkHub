@@ -70,9 +70,9 @@ pub struct Foreman<R> {
 /// Reviewer recorded on gates a benchmark foreman approves.
 pub const BENCHMARK_REVIEWER: &str = "benchmark";
 
-/// Off until a resumed turn of the real `claude` CLI is verified (whether its cost
-/// and turn counts are per run, and the error for a lost conversation). See §5.3.
-const PAUSE_ENABLED: bool = false;
+/// Stages pause on a question and resume the same conversation. How the real
+/// `claude` CLI reports a resumed turn (cost, turns, lost conversation): §5.3.
+const PAUSE_ENABLED: bool = true;
 
 /// Answers a question nobody will answer (limit reached, or a benchmark).
 const AUTO_ANSWER: &str = "No answer is coming: decide yourself and record your assumptions.";
@@ -95,7 +95,7 @@ impl<R: AgentRuntime + 'static> Foreman<R> {
         }
     }
 
-    /// Override whether stages may pause on a question (tests, until it is enabled).
+    /// Override whether stages may pause on a question (tests).
     pub fn with_pause(mut self, pause: bool) -> Self {
         self.pause = pause;
         self
@@ -333,6 +333,7 @@ impl<R: AgentRuntime + 'static> Foreman<R> {
                 branch: handle.branch,
                 conflicts: handle.conflicts,
                 questions: exchange.questions.clone(),
+                cost_total_usd: handle.cost_total_usd,
             };
             Some((paused, format_answers(&exchange.questions, &exchange.answers)))
         });
@@ -488,6 +489,7 @@ async fn record_pause(
                 runtime_session_id: paused.runtime_session_id.clone(),
                 branch: paused.branch.clone(),
                 conflicts: paused.conflicts.clone(),
+                cost_total_usd: paused.cost_total_usd,
             }),
         }];
         if state.benchmark.is_some() || state.question_rounds >= max_questions {

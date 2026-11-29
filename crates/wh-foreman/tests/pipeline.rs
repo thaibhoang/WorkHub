@@ -302,6 +302,7 @@ async fn paused_task(store: &EventStore, home: wh_core::SessionId) -> TaskId {
         runtime_session_id: "rt".into(),
         branch: wh_core::task::task_branch(task),
         conflicts: vec![],
+        cost_total_usd: 0.0,
     };
     let asked = TaskEvent::AgentAsked { stage: "spec".into(), session: home, questions: vec![], resume: Some(resume) };
     append(store, task, asked).await;
