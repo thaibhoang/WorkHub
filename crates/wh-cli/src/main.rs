@@ -1423,7 +1423,10 @@ async fn show_task(store: &EventStore, task: TaskId) -> Result<()> {
     }
     for e in store.read_stream(&task.stream_id()).await? {
         let detail = match e.decode::<TaskEvent>()? {
-            TaskEvent::StageEntered { stage, feedback } => {
+            TaskEvent::StageEntered { stage, continuation: true, .. } => {
+                format!("{stage} (restarted: paused session lost)")
+            }
+            TaskEvent::StageEntered { stage, feedback, .. } => {
                 format!("{stage}{}", feedback.map(|f| format!(" (rework: {})", first_line(&f))).unwrap_or_default())
             }
             TaskEvent::StageExited { stage, outcome, summary, .. } => format!(
@@ -1532,6 +1535,7 @@ async fn run_agent(store: &EventStore, a: RunArgs) -> Result<()> {
         verdict_required: false,
         task_expected_version: None,
         feedback: None,
+        continuation: false,
         factory_version: None,
         benchmark: None,
         sandbox: if a.docker {

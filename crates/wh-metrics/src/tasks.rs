@@ -112,7 +112,7 @@ impl EventHandler for TasksProjection {
                     .execute(&self.pool)
                     .await?;
             }
-            TaskEvent::StageEntered { stage, feedback } => {
+            TaskEvent::StageEntered { stage, feedback, continuation } => {
                 // A PR rework starts while shipped, or after the conflict gate: no stage
                 // has run since the push (`current_stage` is empty) and the PR is open.
                 sqlx::query(&Self::guarded(
@@ -126,7 +126,7 @@ impl EventHandler for TasksProjection {
                 .bind(ev.global_seq)
                 .bind(ev.meta.occurred_at)
                 .bind(stage)
-                .bind(i32::from(feedback.is_some()))
+                .bind(i32::from(feedback.is_some() && !continuation))
                 .execute(&self.pool)
                 .await?;
             }

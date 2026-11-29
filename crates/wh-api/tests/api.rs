@@ -69,7 +69,7 @@ async fn answer_is_validated_and_recorded_once(pool: PgPool) {
     assert!(matches!(res, Err(CommandError::InvalidState(m)) if m.contains("not waiting")));
 
     let session = SessionId::new();
-    task_ev(&store, task, TaskEvent::StageEntered { stage: "impl".into(), feedback: None }).await;
+    task_ev(&store, task, TaskEvent::StageEntered { stage: "impl".into(), feedback: None, continuation: false }).await;
     let questions = vec![Question { text: "Which?".into(), options: vec!["A".into(), "B".into()] }];
     task_ev(&store, task, TaskEvent::AgentAsked { stage: "impl".into(), session, questions, resume: None }).await;
     let before = events().await.len();
@@ -103,7 +103,7 @@ async fn answer_to_several_questions_takes_one_value_each(pool: PgPool) {
     let (_, store) = app(&pool, None);
     let user = || Actor::Human { user: "thai".into() };
     let task = TaskId::new();
-    task_ev(&store, task, TaskEvent::StageEntered { stage: "impl".into(), feedback: None }).await;
+    task_ev(&store, task, TaskEvent::StageEntered { stage: "impl".into(), feedback: None, continuation: false }).await;
     let q = |text: &str| Question { text: text.into(), options: vec!["A".into()] };
     let asked = TaskEvent::AgentAsked {
         stage: "impl".into(),
@@ -291,7 +291,7 @@ async fn gate_resume_and_cancel(pool: PgPool) {
     let (st, err) = call(&app, "POST", &format!("/api/tasks/{id}/gate"), Some(json!({"approved": true}))).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
 
-    task_ev(&store, task, TaskEvent::StageEntered { stage: "spec".into(), feedback: None }).await;
+    task_ev(&store, task, TaskEvent::StageEntered { stage: "spec".into(), feedback: None, continuation: false }).await;
     task_ev(&store, task, TaskEvent::StageExited {
         stage: "spec".into(),
         outcome: StageOutcome::Succeeded,
@@ -344,7 +344,7 @@ async fn double_gate_decision_is_rejected(pool: PgPool) {
     let gate = || TaskEvent::GateRequested { gate: "spec-review".into(), stage: "spec".into() };
     let decisions = |detail: &Value| detail["events"].as_array().unwrap().iter().filter(|e| e["type"] == "GateDecided").count();
 
-    task_ev(&store, task, TaskEvent::StageEntered { stage: "spec".into(), feedback: None }).await;
+    task_ev(&store, task, TaskEvent::StageEntered { stage: "spec".into(), feedback: None, continuation: false }).await;
     task_ev(&store, task, gate()).await;
     let (st, _) = call(&app, "POST", &url, Some(json!({"approved": true}))).await;
     assert_eq!(st, StatusCode::OK);

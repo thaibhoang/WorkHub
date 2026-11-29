@@ -125,6 +125,7 @@ impl Env {
             verdict_required: false,
             task_expected_version: None,
             feedback: None,
+            continuation: false,
             factory_version: None,
             benchmark: None,
             sandbox: Default::default(),

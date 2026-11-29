@@ -120,7 +120,7 @@ async fn task_at_stage(store: &EventStore, factory: Option<&str>, autopilot: boo
     };
     append(store, task, created).await;
     append(store, task, TaskEvent::TaskActivated { autopilot }).await;
-    append(store, task, TaskEvent::StageEntered { stage: "spec".into(), feedback: None }).await;
+    append(store, task, TaskEvent::StageEntered { stage: "spec".into(), feedback: None, continuation: false }).await;
     let summary = Some("SPEC: a login form".into());
     append(store, task, TaskEvent::StageExited { stage: "spec".into(), outcome: StageOutcome::Succeeded, summary, session: None }).await;
     task
@@ -223,7 +223,7 @@ async fn answers_agent_questions(pool: PgPool) {
     let store = EventStore::new(pool);
     let model = Model::new(&["{\"answers\": [{\"option\": \"Email\"}, {\"text\": \"/login\"}], \"rationale\": \"task says email\"}"]);
     let task = task_at_stage(&store, Some("test"), true).await;
-    append(&store, task, TaskEvent::StageEntered { stage: "implement".into(), feedback: None }).await;
+    append(&store, task, TaskEvent::StageEntered { stage: "implement".into(), feedback: None, continuation: false }).await;
     let questions = vec![
         Question { text: "Sign in with?".into(), options: vec!["Email".into(), "GitHub".into()] },
         Question { text: "Which route?".into(), options: vec![] },

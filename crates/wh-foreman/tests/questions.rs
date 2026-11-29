@@ -26,13 +26,15 @@ struct Fake {
     asks: usize,
     /// Prompt of every implement turn, with whether it resumed a conversation.
     turns: Arc<Mutex<Vec<(String, bool)>>>,
-    /// Cancelled during the next implement turn, before it ends.
+    /// Cancelled during the next implement turn or lost resume, before it ends.
     cancel: Arc<Mutex<Option<(EventStore, TaskId)>>>,
+    /// Every resume reports that the conversation is gone.
+    lose_resumes: bool,
 }
 
 impl Fake {
     fn new(asks: usize) -> Self {
-        Self { asks, turns: Default::default(), cancel: Default::default() }
+        Self { asks, turns: Default::default(), cancel: Default::default(), lose_resumes: false }
     }
 
     fn turns(&self) -> Vec<(String, bool)> {
@@ -47,6 +49,14 @@ impl AgentRuntime for Fake {
     async fn run(&self, req: &AgentRequest, tx: UnboundedSender<Signal>) -> Outcome {
         tx.send(Signal::Ready { runtime_session_id: Some("conversation".into()), model: None }).unwrap();
         let resumed = matches!(req.session, SessionMode::Resume(_));
+        if resumed && self.lose_resumes {
+            let cancel = self.cancel.lock().unwrap().take();
+            if let Some((store, task)) = cancel {
+                append(&store, task, TaskEvent::TaskCancelled { reason: "stop".into() }).await;
+            }
+            let class = wh_core::FailureClass::SessionLost;
+            return Outcome::failed(class, "no conversation found", false, std::time::Duration::ZERO);
+        }
         // The autopilot's own turn (no tools): it answers the pending question.
         let summary = if req.tools.as_ref().is_some_and(Vec::is_empty) {
             r#"{"answers": [{"option": "B"}], "rationale": "simpler"}"#
@@ -120,6 +130,15 @@ agents:
         )
         .unwrap();
         Self { dir, store: EventStore::new(pool), fake: Fake::new(asks) }
+    }
+
+    /// Run implement in the docker sandbox (the fake runtime never calls docker).
+    fn docker(self) -> Self {
+        let path = self.dir.path().join("factory/factory.yaml");
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        let docker = "max_questions: 1, sandbox: { kind: docker, image: x } }";
+        std::fs::write(&path, yaml.replace("max_questions: 1 }", docker)).unwrap();
+        self
     }
 
     fn factory(&self) -> Factory {
@@ -330,21 +349,91 @@ async fn benchmark_auto_answers(pool: PgPool) {
     assert!(matches!(answered.decode().unwrap(), TaskEvent::UserAnswered { user, .. } if user == AUTO_ANSWER_USER));
 }
 
-#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
-async fn lost_blocks(pool: PgPool) {
-    let env = Env::new(pool, 1);
+/// Ask, let `lose` break the paused session, answer: the stage restarts and finishes.
+async fn lost_restarts(env: Env, lose: impl Fn(&Path, &Path)) {
     let mut foreman = env.foreman();
     let task = env.task(None).await;
     let state = foreman.drive(task).await.unwrap();
-    let home = state.paused.unwrap().resume.unwrap().home_session;
-    std::fs::remove_dir_all(env.dir.path().join("data/worktrees").join(home.to_string())).unwrap();
+    let home = state.paused.unwrap().resume.unwrap().home_session.to_string();
+    let worktree = env.dir.path().join("data/worktrees").join(&home);
+    let sandbox_home = env.dir.path().join("data/sandbox-home").join(&home);
+    lose(&worktree, &sandbox_home);
 
     env.answer(task).await.unwrap();
     let state = foreman.drive(task).await.unwrap();
+    assert_eq!(state.status, TaskStatus::Done);
+
+    let turns = env.fake.turns();
+    assert_eq!(turns.len(), 2);
+    let (prompt, resumed) = &turns[1];
+    assert!(!resumed, "a new session, not a resume");
+    assert!(prompt.contains("Questions already answered") && prompt.contains("Which?\nAnswer: A"), "{prompt}");
+    let continuations = env.events(task).await.iter().filter(|e| {
+        matches!(e.decode(), Ok(TaskEvent::StageEntered { continuation: true, .. }))
+    }).count();
+    assert_eq!(continuations, 1);
+    assert!(!worktree.exists() && !sandbox_home.exists());
+    assert_eq!(env.committed(task), "turn 2");
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn lost_worktree_restarts(pool: PgPool) {
+    lost_restarts(Env::new(pool, 1), |worktree, _| std::fs::remove_dir_all(worktree).unwrap()).await;
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn lost_sandbox_home_restarts(pool: PgPool) {
+    let env = Env::new(pool, 1).docker();
+    lost_restarts(env, |_, home| std::fs::remove_dir_all(home).unwrap()).await;
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn lost_conversation_restarts(pool: PgPool) {
+    let mut env = Env::new(pool, 1).docker();
+    env.fake.lose_resumes = true;
+    lost_restarts(env, |worktree, home| assert!(worktree.exists() && home.exists())).await;
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn lost_twice_blocks(pool: PgPool) {
+    let mut env = Env::new(pool, 2);
+    env.fake.lose_resumes = true;
+    let mut foreman = env.foreman();
+    let task = env.task(None).await;
+    foreman.drive(task).await.unwrap();
+    env.answer(task).await.unwrap();
+
+    // Lost → restarted → asks again (answered automatically: the limit is 1) → lost.
+    let state = foreman.drive(task).await.unwrap();
     let TaskStatus::Blocked { reason } = &state.status else { panic!("{:?}", state.status) };
-    assert!(reason.starts_with("cannot resume the paused conversation: "), "{reason}");
+    assert!(reason.starts_with("cannot resume the paused conversation: lost again"), "{reason}");
+    assert_eq!(env.fake.turns().len(), 2, "no third implement session");
+    assert_eq!(env.count(task, "StageResumed").await, 2);
 
     env.append(task, TaskEvent::TaskResumed { stage: None, comment: None }).await;
     assert_eq!(foreman.drive(task).await.unwrap().status, TaskStatus::Done);
-    assert!(!env.fake.turns()[1].1, "the stage was rerun, not resumed");
+    let turns = env.fake.turns();
+    assert!(!turns[2].1 && !turns[2].0.contains("Questions already answered"), "{}", turns[2].0);
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn lost_resume_of_a_cancelled_task_is_not_restarted(pool: PgPool) {
+    let mut env = Env::new(pool, 1);
+    env.fake.lose_resumes = true;
+    let mut foreman = env.foreman();
+    let task = env.task(None).await;
+    let state = foreman.drive(task).await.unwrap();
+    let home = state.paused.unwrap().resume.unwrap().home_session.to_string();
+    let worktree = env.dir.path().join("data/worktrees").join(home);
+
+    env.answer(task).await.unwrap();
+    *env.fake.cancel.lock().unwrap() = Some((env.store.clone(), task));
+    let state = foreman.drive(task).await.unwrap();
+    assert_eq!(state.status, TaskStatus::Cancelled);
+    let continuations = env.events(task).await.iter().filter(|e| {
+        matches!(e.decode(), Ok(TaskEvent::StageEntered { continuation: true, .. }))
+    }).count();
+    assert_eq!(continuations, 0);
+    assert_eq!(env.fake.turns().len(), 1, "no second implement session");
+    assert!(!worktree.exists());
 }
