@@ -105,6 +105,10 @@ function Actions({ p }: { p: ProposalRow }) {
     onError: (e) => toast.error(e.message),
   })
   const busy = decide.isPending || apply.isPending || withdraw.isPending
+  // A factory that ships to GitHub gets a pull request instead of a local cherry-pick.
+  const { data: factory } = useQuery({ queryKey: ['factory'], queryFn: api.factory })
+  const viaPr = !!factory?.github && factory.name === p.factory
+  const version = <code>{p.proposed_factory_version?.slice(0, 7)}</code>
 
   if (p.status === 'open') {
     return (
@@ -112,9 +116,18 @@ function Actions({ p }: { p: ProposalRow }) {
         <CardHeader>
           <CardTitle>Review this proposal</CardTitle>
           <CardDescription>
-            Approving cherry-picks the commit from <code>{p.branch}</code> onto the factory repo's current branch. Restart the foreman
-            afterwards to use version <code>{p.proposed_factory_version?.slice(0, 7)}</code>. When you reject, the improver reads your
-            comment on its next run.
+            {viaPr ? (
+              <>
+                Approving pushes <code>{p.branch}</code> and opens a pull request. Version {version} goes live once it is merged and the
+                server runs the new code.
+              </>
+            ) : (
+              <>
+                Approving cherry-picks the commit from <code>{p.branch}</code> onto the factory repo's current branch. Restart the
+                foreman afterwards to use version {version}.
+              </>
+            )}{' '}
+            When you reject, the improver reads your comment on its next run.
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-4">
@@ -124,7 +137,7 @@ function Actions({ p }: { p: ProposalRow }) {
           </div>
           <div className="flex flex-wrap gap-2">
             <Button onClick={() => decide.mutate(true)} disabled={busy}>
-              <Check /> Approve &amp; apply
+              <Check /> {viaPr ? 'Approve & open PR' : 'Approve & apply'}
             </Button>
             <Button variant="outline" onClick={() => decide.mutate(false)} disabled={busy || !comment.trim()}>
               <X /> Reject with comment
@@ -140,8 +153,25 @@ function Actions({ p }: { p: ProposalRow }) {
         <CardHeader>
           <CardTitle>Approved, not rolled out yet</CardTitle>
           <CardDescription>
-            Apply cherry-picks <code>{p.commit_sha?.slice(0, 10)}</code> onto the factory repo. If you merge <code>{p.branch}</code> by
-            hand, the rollout is detected when the foreman starts with version <code>{p.proposed_factory_version?.slice(0, 7)}</code>.
+            {p.pr_url ? (
+              <>
+                Pull request{' '}
+                <a href={p.pr_url} target="_blank" rel="noreferrer" className="font-medium text-primary underline underline-offset-2">
+                  #{p.pr_number}
+                </a>{' '}
+                is open. The rollout is detected when the foreman starts with version {version}, after the merge and an update.
+              </>
+            ) : viaPr ? (
+              <>
+                Apply pushes <code>{p.branch}</code> and opens a pull request; the rollout is detected when the foreman starts with
+                version {version}.
+              </>
+            ) : (
+              <>
+                Apply cherry-picks <code>{p.commit_sha?.slice(0, 10)}</code> onto the factory repo. If you merge <code>{p.branch}</code>{' '}
+                by hand, the rollout is detected when the foreman starts with version {version}.
+              </>
+            )}{' '}
             If it cannot be applied (e.g. the factory repo is gone), withdraw it with a comment the improver will read.
           </CardDescription>
         </CardHeader>
@@ -152,7 +182,7 @@ function Actions({ p }: { p: ProposalRow }) {
           </div>
           <div className="flex flex-wrap gap-2">
             <Button onClick={() => apply.mutate()} disabled={busy}>
-              <GitMerge /> Apply now
+              <GitMerge /> {p.pr_url ? 'Push again' : viaPr ? 'Open pull request' : 'Apply now'}
             </Button>
             <Button variant="outline" onClick={() => withdraw.mutate()} disabled={busy || !comment.trim()}>
               <X /> Withdraw

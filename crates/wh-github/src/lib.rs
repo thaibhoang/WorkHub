@@ -4,10 +4,12 @@
 //! - [`ship`]: push the task branch and open / find its pull request.
 //! - [`GithubService`]: issue intake and PR tracking (reviews, CI, merge).
 //! - [`commands`]: `wh task ship`, `wh github check`.
+//! - [`proposal`]: roll out an approved improver proposal as a pull request.
 
 pub mod cli;
 pub mod commands;
 pub mod poll;
+pub mod proposal;
 pub mod service;
 pub mod ship;
 

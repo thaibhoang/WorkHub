@@ -839,7 +839,7 @@ impl WorkHub {
     }
 
     #[tool(
-        description = "Roll out an approved proposal: cherry-picks its commit onto the factory repo's current branch. Needs confirmation: the first call returns needs_confirmation.",
+        description = "Roll out an approved proposal: for a factory with github: pushes its branch and opens a pull request (live once merged); otherwise cherry-picks its commit onto the factory repo's current branch. Needs confirmation: the first call returns needs_confirmation.",
         annotations(destructive_hint = true)
     )]
     async fn apply_proposal(&self, Parameters(p): Parameters<ApplyProposalArgs>) -> ToolResult {

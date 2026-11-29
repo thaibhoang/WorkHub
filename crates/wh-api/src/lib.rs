@@ -567,8 +567,11 @@ async fn apply_proposal(
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<String>,
 ) -> ApiResult<Ok_> {
-    let version = wh_improver::commands::apply(&s.store, user.actor(), parse_id(&id, "proposal")?).await?;
-    Ok(ok(format!("rolled out as factory version {version}; restart the foreman to use it")))
+    // A factory that ships to GitHub gets a pull request; otherwise the commit is cherry-picked.
+    let gh = wh_github::Gh::new(std::env::var_os("WH_GH_BIN").unwrap_or_else(|| "gh".into()));
+    let applied =
+        wh_github::proposal::apply_proposal(&s.store, s.factory.as_deref(), &gh, user.actor(), parse_id(&id, "proposal")?).await?;
+    Ok(ok(applied.message()))
 }
 
 #[derive(Deserialize)]

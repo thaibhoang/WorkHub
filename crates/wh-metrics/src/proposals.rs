@@ -150,6 +150,15 @@ impl EventHandler for ProposalsProjection {
                 .execute(&self.pool)
                 .await?;
             }
+            ProposalEvent::ProposalPrOpened { pr_url, pr_number, .. } => {
+                sqlx::query(&Self::guarded("pr_url = $3, pr_number = $4"))
+                    .bind(id)
+                    .bind(seq)
+                    .bind(pr_url)
+                    .bind(pr_number as i64)
+                    .execute(&self.pool)
+                    .await?;
+            }
             ProposalEvent::ProposalRolledOut { factory_version, .. } => {
                 sqlx::query(&Self::guarded("status = 'rolled_out', rolled_out_at = $3, rolled_out_version = $4"))
                     .bind(id)
@@ -204,12 +213,14 @@ pub struct ProposalRow {
     pub decision_comment: Option<String>,
     pub rolled_out_at: Option<DateTime<Utc>>,
     pub rolled_out_version: Option<String>,
+    pub pr_url: Option<String>,
+    pub pr_number: Option<i64>,
 }
 
 const PROPOSAL_COLS: &str = "proposal_id, factory, status, trigger, focus, requested_by, requested_at, started_at, \
      finished_at, base_factory_version, sessions_observed, title, rationale, expected_impact, evidence, files, diff, \
      branch, commit_sha, proposed_factory_version, message, cost_usd, duration_ms, transcript, decided_by, decided_at, \
-     decision_comment, rolled_out_at, rolled_out_version";
+     decision_comment, rolled_out_at, rolled_out_version, pr_url, pr_number";
 
 /// Improver runs, newest first. `status` may be a single status or `inbox`
 /// (open proposals plus approved ones not rolled out yet).

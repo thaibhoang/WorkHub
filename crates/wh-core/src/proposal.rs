@@ -81,6 +81,16 @@ pub enum ProposalEvent {
         reviewer: String,
         comment: String,
     },
+    /// The approved change was pushed and a pull request opened against the
+    /// factory repo (factory with `github:`). It goes live once merged and the
+    /// factory reloaded, which `detect_rollouts` records like a hand merge.
+    ProposalPrOpened {
+        repo: String,
+        pr_number: u64,
+        pr_url: String,
+        branch: String,
+        commit: String,
+    },
     /// The change is live: the factory now loads with `factory_version`.
     ProposalRolledOut {
         factory_version: String,
@@ -99,6 +109,7 @@ impl DomainEvent for ProposalEvent {
             Self::ImprovementFailed { .. } => "ImprovementFailed",
             Self::ProposalDecided { .. } => "ProposalDecided",
             Self::ProposalWithdrawn { .. } => "ProposalWithdrawn",
+            Self::ProposalPrOpened { .. } => "ProposalPrOpened",
             Self::ProposalRolledOut { .. } => "ProposalRolledOut",
         }
     }
@@ -151,6 +162,8 @@ pub struct ProposalState {
     pub factory_file: Option<String>,
     pub title: Option<String>,
     pub files: Vec<String>,
+    /// Pull request opened for the change (`ProposalPrOpened`), if any.
+    pub pr_url: Option<String>,
     /// Event id of the first event (cause of later ones).
     pub first_event: Option<Uuid>,
 }
@@ -194,6 +207,7 @@ impl ProposalState {
                 self.status = if approved { ProposalStatus::Approved } else { ProposalStatus::Rejected }
             }
             ProposalEvent::ProposalWithdrawn { .. } => self.status = ProposalStatus::Withdrawn,
+            ProposalEvent::ProposalPrOpened { pr_url, .. } => self.pr_url = Some(pr_url),
             ProposalEvent::ProposalRolledOut { .. } => self.status = ProposalStatus::RolledOut,
         }
     }

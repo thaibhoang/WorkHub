@@ -2544,6 +2544,7 @@ dependencies = [
  "wh-core",
  "wh-eventstore",
  "wh-factory",
+ "wh-github",
  "wh-improver",
  "wh-metrics",
 ]
@@ -2715,6 +2716,7 @@ dependencies = [
  "wh-core",
  "wh-eventstore",
  "wh-factory",
+ "wh-improver",
  "wh-metrics",
 ]
 
