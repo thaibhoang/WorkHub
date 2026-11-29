@@ -2,7 +2,7 @@
 
 ## Split of part 5 (size L; each ships on its own, in this order)
 - **5a. API: answer + conversation** (this spec).
-- **5b. Metrics: waiting time and interventions.** New migration `0015`, idempotent projection of question turns (asked/answered times, who). Subtract answer waits from task cycle times (`totals`, `cycle_times`, and any other timestamp difference; `session_facts.duration_ms` is CLI run time, so check it and add a test rather than change it). Count each human Q&A turn as an intervention (not `foreman:auto`, not `autopilot`) in dashboard and `version_stats`, add wait p50/p95, keep `benchmark_run IS NULL`, test that rebuild is identical.
+- **5b. Metrics: waiting time and interventions.** New migration with the next free migration number (0016 or later), idempotent projection of question turns (asked/answered times, who). Subtract answer waits from task cycle times (`totals`, `cycle_times`, and any other timestamp difference; `session_facts.duration_ms` is CLI run time, so check it and add a test rather than change it). Count each human Q&A turn as an intervention (not `foreman:auto`, not `autopilot`) in dashboard and `version_stats`, add wait p50/p95, keep `benchmark_run IS NULL`, test that rebuild is identical.
 - **5c. Inbox and improver feedback.** `GET /api/inbox` (live tasks `awaiting_input` with their questions, plus `awaiting_gate`); improver observe lists questions with answers as feedback (autopilot labelled apart, auto answers marked, benchmarks excluded).
 
 ## Goal
