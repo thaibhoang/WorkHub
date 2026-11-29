@@ -168,7 +168,11 @@ function Conversation({ id }: { id: string }) {
 
   const bottom = useRef<HTMLDivElement>(null)
   const count = data?.events.length ?? 0
-  useEffect(() => bottom.current?.scrollIntoView({ block: 'end' }), [count])
+  // A block body: an effect must return nothing or a cleanup function, and newer
+  // Chrome returns a Promise from scrollIntoView, which React would call on unmount.
+  useEffect(() => {
+    bottom.current?.scrollIntoView({ block: 'end' })
+  }, [count])
 
   if (error) return <ApiDown error={error} />
   if (isLoading || !data) return <Skeleton className="h-64" />
