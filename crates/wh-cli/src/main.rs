@@ -1,5 +1,6 @@
 mod bench;
 mod github;
+mod restart;
 mod sandbox;
 
 use std::{
@@ -88,6 +89,9 @@ enum Cmd {
         /// Do not run the autopilot (gates and questions of autopilot tasks then wait for a human)
         #[arg(long)]
         no_autopilot: bool,
+        /// Do not run the orchestrator (orchestrated tasks then wait)
+        #[arg(long)]
+        no_orchestrator: bool,
         #[arg(long, env = "WH_GH_BIN", default_value = "gh")]
         gh_bin: PathBuf,
     },
@@ -163,6 +167,9 @@ enum Cmd {
         /// With --foreman: do not run the autopilot
         #[arg(long)]
         no_autopilot: bool,
+        /// With --foreman: do not run the orchestrator
+        #[arg(long)]
+        no_orchestrator: bool,
         #[arg(long, env = "WH_GH_BIN", default_value = "gh")]
         gh_bin: PathBuf,
         /// Directory of benchmark suites offered in the UI
@@ -345,6 +352,9 @@ enum TaskCmd {
         /// With --start: autopilot mode, an agent decides gates and answers questions instead of you
         #[arg(long, requires = "start")]
         autopilot: bool,
+        /// With --start: orchestrate it, an agent plans, creates and starts its subtasks in order (on autopilot) until done
+        #[arg(long, requires = "start", conflicts_with = "autopilot")]
+        orchestrate: bool,
     },
     /// Start a draft task; the foreman then runs its pipeline
     Start {
@@ -355,6 +365,9 @@ enum TaskCmd {
         /// Autopilot mode: an agent decides gates and answers questions instead of you
         #[arg(long)]
         autopilot: bool,
+        /// Orchestrate it (a big task): no pipeline of its own; an agent plans, creates and starts its subtasks in dependency order (on autopilot) and completes it when all are merged
+        #[arg(long, conflicts_with_all = ["subtree", "autopilot"])]
+        orchestrate: bool,
     },
     /// Move a task under another parent (tasks form a tree; cycles are refused)
     Move {
@@ -625,9 +638,10 @@ async fn main() -> Result<()> {
         .database_url
         .or_else(|| std::env::var("DATABASE_URL").ok())
         .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set (see .env.example)"))?;
-    // Every following consumer (6 projections, SSE, foreman, scorer, improver, bench, autopilot, assistant)
+    // Every following consumer (7 projections, SSE, foreman, scorer, improver, bench, autopilot, orchestrator,
+    // restart-on-merge, assistant)
     // holds a LISTEN connection for its lifetime, so leave plenty of room for queries.
-    let pool = PgPoolOptions::new().max_connections(24).connect(&url).await?;
+    let pool = PgPoolOptions::new().max_connections(28).connect(&url).await?;
     let store = EventStore::new(pool.clone());
 
     match cli.cmd {
@@ -690,16 +704,23 @@ async fn main() -> Result<()> {
             println!("migrations applied");
         }
         Cmd::Task { cmd } => match cmd {
-            TaskCmd::Create { title, body, factory, no_factory, parent, start, autopilot } => {
+            TaskCmd::Create { title, body, factory, no_factory, parent, start, autopilot, orchestrate } => {
                 let factory = task_factory(no_factory, &factory)?;
-                let t = NewTask { title, body, source: TaskSource::Cli, factory, parent, start, autopilot };
+                let t = NewTask { title, body, source: TaskSource::Cli, factory, parent, start: start && !orchestrate, autopilot };
                 let id = commands::create_task(&store, local_user(), t).await?;
+                if orchestrate {
+                    commands::orchestrate(&store, local_user(), id).await?;
+                }
                 println!("{id}");
                 if !start {
                     eprintln!("draft: start it with `wh task start {id}`");
                 }
             }
-            TaskCmd::Start { task, subtree, autopilot } => {
+            TaskCmd::Start { task, subtree: _, autopilot: _, orchestrate: true } => {
+                commands::orchestrate(&store, local_user(), task).await?;
+                println!("started {task} (orchestrated: the orchestrator plans and runs its subtasks)");
+            }
+            TaskCmd::Start { task, subtree, autopilot, orchestrate: false } => {
                 let started = commands::activate(&store, local_user(), task, subtree, autopilot).await?;
                 for id in &started {
                     println!("started {id}{}", if autopilot { " (autopilot)" } else { "" });
@@ -726,7 +747,7 @@ async fn main() -> Result<()> {
                         t.title,
                         t.blocked_reason.map(|r| format!("  [blocked: {}]", first_line(&r))).unwrap_or_default()
                             + &t.pr_url.map(|u| format!("  [PR {}: {u}]", t.pr_state.as_deref().unwrap_or("?"))).unwrap_or_default()
-                            + if t.autopilot { "  [autopilot]" } else { "" }
+                            + if t.orchestrate { "  [orchestrated]" } else if t.autopilot { "  [autopilot]" } else { "" }
                     );
                 }
             }
@@ -809,7 +830,26 @@ async fn main() -> Result<()> {
                     g.conflict_gate.as_ref().map(|s| format!("  conflict gate: {s}")).unwrap_or_default(),
                     g.issues.as_ref().map(|i| format!("  issues labelled '{}'", i.label)).unwrap_or_default(),
                 );
+                if g.auto_merge || g.restart_on_merge {
+                    println!(
+                        "  {}{}",
+                        if g.auto_merge { format!("auto-merge ({}) for autopilot tasks", g.merge_method) } else { String::new() },
+                        if g.restart_on_merge { "  restart the local server after merges" } else { "" },
+                    );
+                }
             }
+            let o = &f.orchestrator;
+            println!(
+                "
+orchestrator: model {}  budget ${}  at most {} running, {} subtasks, {} resumes each, {} rounds{}",
+                o.model,
+                o.budget_usd,
+                o.max_running,
+                o.max_subtasks,
+                o.max_resumes,
+                o.max_rounds,
+                if o.guidelines.is_some() { "  (with policy)" } else { "" },
+            );
             if !f.scorers.is_empty() {
                 println!("\nscorers:");
                 for sc in &f.scorers {
@@ -825,7 +865,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Foreman { factory, max_parallel, claude_bin, no_scorers, no_improver, no_bench, no_github, no_autopilot, gh_bin } => {
+        Cmd::Foreman { factory, max_parallel, claude_bin, no_scorers, no_improver, no_bench, no_github, no_autopilot, no_orchestrator, gh_bin } => {
             let f = Factory::load(&factory)?;
             println!("foreman for factory '{}' (version {}), Ctrl+C to stop", f.name, f.version);
             let scorer = run_scorer(&store, f.clone(), max_parallel, claude_bin.clone(), !no_scorers);
@@ -833,16 +873,18 @@ async fn main() -> Result<()> {
             let bench = run_bench_worker(&store, claude_bin.clone(), !no_bench);
             let gh = run_github(&store, f.clone(), gh_bin.clone(), !no_github);
             let autopilot = run_autopilot(&store, f.clone(), max_parallel, claude_bin.clone(), !no_autopilot);
-            let (a, b, c, d, e, g, h) = tokio::join!(
+            let orchestrator = run_orchestrator(&store, f.clone(), max_parallel, claude_bin.clone(), !no_orchestrator, None);
+            let (a, b, c, d, e, g, h, i) = tokio::join!(
                 run_foreman(&store, f, max_parallel, claude_bin, gh_bin, None),
                 run_projections(&store),
                 scorer,
                 improver,
                 bench,
                 gh,
-                autopilot
+                autopilot,
+                orchestrator
             );
-            a.and(b).and(c).and(d).and(e).and(g).and(h)?;
+            a.and(b).and(c).and(d).and(e).and(g).and(h).and(i)?;
         }
         Cmd::Cleanup { factory, dry_run, grace_hours, cache_max_gb } => {
             let f = Factory::load(&factory)?;
@@ -1018,6 +1060,7 @@ async fn main() -> Result<()> {
             no_bench,
             no_github,
             no_autopilot,
+            no_orchestrator,
             gh_bin,
             bench_dir,
             web_dir,
@@ -1062,6 +1105,7 @@ async fn main() -> Result<()> {
                     Err(why) => wh_api::system::SelfUpdate::Disabled(why),
                 }
             };
+            let pipeline_update = self_update.clone();
             let state = wh_api::AppState {
                 store: store.clone(),
                 factory: f.clone().map(std::sync::Arc::new),
@@ -1103,15 +1147,27 @@ async fn main() -> Result<()> {
                         let bench = run_bench_worker(&store, claude_bin.clone(), !no_bench);
                         let gh = run_github(&store, f.clone(), gh_bin.clone(), !no_github);
                         let autopilot = run_autopilot(&store, f.clone(), max_parallel, claude_bin.clone(), !no_autopilot);
-                        let (a, b, c, d, e, g) = tokio::join!(
+                        let self_update = pipeline_update;
+                        let updater = match &self_update {
+                            wh_api::system::SelfUpdate::Enabled(u) => Some(u.clone()),
+                            wh_api::system::SelfUpdate::Disabled(_) => None,
+                        };
+                        let restart = run_restart_on_merge(&store, f.clone(), updater.clone());
+                        // Wait for the update only when merges restart the server.
+                        let barrier = updater.filter(|_| restart_applies(&f, &self_update));
+                        let orchestrator =
+                            run_orchestrator(&store, f.clone(), max_parallel, claude_bin.clone(), !no_orchestrator, Some((drain.clone(), barrier)));
+                        let (a, b, c, d, e, g, h, i) = tokio::join!(
                             run_foreman(&store, f, max_parallel, claude_bin, gh_bin, Some(drain)),
                             scorer,
                             improver,
                             bench,
                             gh,
-                            autopilot
+                            autopilot,
+                            orchestrator,
+                            restart
                         );
-                        a.and(b).and(c).and(d).and(e).and(g)
+                        a.and(b).and(c).and(d).and(e).and(g).and(h).and(i)
                     }
                     _ => Ok(()),
                 }
@@ -1310,6 +1366,65 @@ async fn run_autopilot(store: &EventStore, f: Factory, max_parallel: usize, clau
         println!("autopilot: task {task} at startup: {handled:?}");
     }
     Subscription::new(store.clone()).run(&mut svc, ctrl_c()).await
+}
+
+/// Orchestrator until Ctrl+C: reruns rounds a previous process never finished, then
+/// drives orchestrated tasks as their subtasks progress. In `wh serve` it takes part
+/// in draining and waits for the self-update after merges (`serve`).
+async fn run_orchestrator(
+    store: &EventStore,
+    f: Factory,
+    max_parallel: usize,
+    claude_bin: PathBuf,
+    enabled: bool,
+    serve: Option<(std::sync::Arc<wh_core::Drain>, Option<std::sync::Arc<wh_api::system::Updater>>)>,
+) -> Result<()> {
+    if !enabled {
+        return Ok(());
+    }
+    println!("orchestrator: {} (subtasks of orchestrated tasks)", f.orchestrator.model);
+    let dispatch = wh_orchestrator::Dispatch::Spawn(std::sync::Arc::new(tokio::sync::Semaphore::new(max_parallel)));
+    let mut svc = wh_orchestrator::OrchestratorService::new(store.clone(), f, ClaudeCode::new(claude_bin), data_dir(), dispatch);
+    if let Some((drain, updater)) = serve {
+        svc = svc.with_drain(drain);
+        if let Some(u) = updater {
+            svc = svc.with_barrier(std::sync::Arc::new(restart::UpdateBarrier(u)));
+        }
+    }
+    svc.start_from_head_if_new().await?;
+    for (task, handled) in svc.recover().await? {
+        println!("orchestrator: task {task} at startup: {handled:?}");
+    }
+    Subscription::new(store.clone()).run(&mut svc, ctrl_c()).await
+}
+
+/// Whether merges of this factory restart this server: `github.restart_on_merge` and
+/// a self-update for the factory's own repository.
+fn restart_applies(f: &Factory, self_update: &wh_api::system::SelfUpdate) -> bool {
+    let wh_api::system::SelfUpdate::Enabled(u) = self_update else { return false };
+    f.github.as_ref().is_some_and(|g| g.restart_on_merge) && std::fs::canonicalize(&f.repo).is_ok_and(|r| r == u.repo())
+}
+
+/// Self-update on merged PRs until Ctrl+C (`github.restart_on_merge`).
+async fn run_restart_on_merge(
+    store: &EventStore,
+    f: Factory,
+    updater: Option<std::sync::Arc<wh_api::system::Updater>>,
+) -> Result<()> {
+    let Some(updater) = updater else { return Ok(()) };
+    if !f.github.as_ref().is_some_and(|g| g.restart_on_merge) {
+        return Ok(());
+    }
+    if std::fs::canonicalize(&f.repo).ok().as_deref() != Some(updater.repo()) {
+        println!("restart on merge: off (the factory repo is not the checkout this server runs from)");
+        return Ok(());
+    }
+    println!("restart on merge: the server updates and restarts itself after each merged PR");
+    let mut h = restart::RestartOnMerge { store: store.clone(), updater, factory: f.name.clone() };
+    if store.load_checkpoint(restart::RestartOnMerge::NAME).await? == 0 {
+        store.save_checkpoint(restart::RestartOnMerge::NAME, store.head_seq().await?).await?;
+    }
+    Subscription::new(store.clone()).run(&mut h, ctrl_c()).await
 }
 
 /// Chat assistant until Ctrl+C: settle turns a previous process left running, then
@@ -1516,9 +1631,14 @@ async fn show_task(store: &EventStore, task: TaskId) -> Result<()> {
         println!("subtask: {}  {:<10}  {}", c.task_id, c.status, c.title);
     }
     if state.status == wh_core::task::TaskStatus::Draft {
-        println!("draft: start it with `wh task start {task}` (add --autopilot to let an agent decide gates and questions)");
+        println!("draft: start it with `wh task start {task}` (add --autopilot to let an agent decide gates and questions, or --orchestrate to let an agent run its subtasks)");
     }
-    if state.autopilot {
+    if state.orchestrate {
+        println!("orchestrated: the orchestrator plans, creates and starts its subtasks (round {})", state.orchestrator_rounds);
+        if let Some(plan) = &state.orchestrator_plan {
+            println!("plan: {plan}");
+        }
+    } else if state.autopilot {
         println!("autopilot: gates and questions are decided by the autopilot agent");
     }
     if let Some(pending) = &state.pending_questions {
@@ -1661,6 +1781,7 @@ async fn run_agent(store: &EventStore, a: RunArgs) -> Result<()> {
         },
         env: Default::default(),
         merge: None,
+        fetch_base: None,
     };
     println!("task {task_id}");
     let runner = Runner::new(store.clone(), ClaudeCode::new(a.claude_bin), RunnerConfig { data_dir: data_dir() });

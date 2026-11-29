@@ -67,6 +67,10 @@ pub struct TaskStateDto {
     pub parent: Option<TaskId>,
     /// Gates and questions are decided by the autopilot agent.
     pub autopilot: bool,
+    /// Driven by the orchestrator (subtasks) instead of the pipeline.
+    pub orchestrate: bool,
+    /// The orchestrator's plan for its next rounds.
+    pub orchestrator_plan: Option<String>,
     /// Questions an agent asked that wait for an answer (`POST /tasks/:id/answer`);
     /// set only while the task is `awaiting_input`.
     pub pending_questions: Option<PendingQuestionsDto>,
@@ -223,6 +227,8 @@ impl From<&TaskState> for TaskStateDto {
             pr_rework_loops: s.pr_rework_loops,
             parent: s.parent,
             autopilot: s.autopilot,
+            orchestrate: s.orchestrate,
+            orchestrator_plan: s.orchestrator_plan.clone(),
             pending_questions: PendingQuestionsDto::of(s),
             external_ref: s
                 .external_ref
@@ -529,6 +535,10 @@ pub struct CreateTaskBody {
     /// Start in autopilot mode (needs `start`).
     #[serde(default)]
     pub autopilot: bool,
+    /// Start as an orchestrated task (needs `start`): an agent plans, creates and
+    /// starts its subtasks in order, on autopilot.
+    #[serde(default)]
+    pub orchestrate: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -539,6 +549,9 @@ pub struct StartBody {
     /// Run the started tasks in autopilot mode.
     #[serde(default)]
     pub autopilot: bool,
+    /// Start only this task, as an orchestrated task (implies autopilot; not with `subtree`).
+    #[serde(default)]
+    pub orchestrate: bool,
 }
 
 #[derive(Debug, Deserialize)]

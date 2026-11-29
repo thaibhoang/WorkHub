@@ -25,12 +25,20 @@ export function NewTaskDialog({ parent, trigger }: { parent?: { id: string; titl
   const [body, setBody] = useState('')
   const [start, setStart] = useState(false)
   const [autopilot, setAutopilot] = useState(false)
+  const [orchestrate, setOrchestrate] = useState(false)
   const qc = useQueryClient()
   const navigate = useNavigate()
   const { data: factory } = useQuery({ queryKey: ['factory'], queryFn: api.factory, staleTime: Infinity })
 
   const create = useMutation({
-    mutationFn: () => api.createTask({ title, body: body || undefined, parent: parent?.id, start, autopilot: start && autopilot }),
+    mutationFn: () => api.createTask({
+        title,
+        body: body || undefined,
+        parent: parent?.id,
+        start,
+        autopilot: start && autopilot && !orchestrate,
+        orchestrate: start && orchestrate,
+      }),
     onSuccess: (r) => {
       qc.invalidateQueries({ queryKey: ['tasks'] })
       if (parent) qc.invalidateQueries({ queryKey: ['task', parent.id] })
@@ -111,9 +119,33 @@ export function NewTaskDialog({ parent, trigger }: { parent?: { id: string; titl
               </span>
             </label>
           ) : null}
+          {factory ? (
+            <label className={`flex items-start gap-2 text-sm ${start ? '' : 'opacity-50'}`}>
+              <input
+                type="checkbox"
+                className="mt-0.5 size-4 accent-primary"
+                checked={start && orchestrate}
+                disabled={!start}
+                onChange={(e) => setOrchestrate(e.target.checked)}
+              />
+              <span>
+                Orchestrate (big task): an agent splits it into subtasks, runs them on autopilot in dependency order,
+                merges them and completes the task, without you
+                {start ? '' : ' (chosen when the task starts)'}
+              </span>
+            </label>
+          ) : null}
           <DialogFooter>
             <Button type="submit" disabled={!title.trim() || create.isPending}>
-              {create.isPending ? 'Creating…' : start ? (autopilot ? 'Create and start on autopilot' : 'Create and start') : 'Create draft'}
+              {create.isPending
+                ? 'Creating…'
+                : start
+                  ? orchestrate
+                    ? 'Create and orchestrate'
+                    : autopilot
+                      ? 'Create and start on autopilot'
+                      : 'Create and start'
+                  : 'Create draft'}
             </Button>
           </DialogFooter>
         </form>

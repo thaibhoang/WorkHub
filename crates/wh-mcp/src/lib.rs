@@ -106,6 +106,9 @@ pub struct CreateTaskArgs {
     /// With start: an autopilot agent decides its gates and questions instead of the user.
     #[serde(default)]
     pub autopilot: bool,
+    /// With start: orchestrate it (an agent splits it into subtasks, runs them in order on autopilot, merges, completes it).
+    #[serde(default)]
+    pub orchestrate: bool,
     /// Run it through the factory pipeline (default true). false = a manual task agents never touch.
     pub pipeline: Option<bool>,
 }
@@ -120,6 +123,9 @@ pub struct StartTaskArgs {
     /// Autopilot: an agent decides gates and questions instead of the user.
     #[serde(default)]
     pub autopilot: bool,
+    /// Orchestrate this task (not with subtree): an agent plans and creates its subtasks, starts them in dependency order on autopilot, and completes it when all are merged.
+    #[serde(default)]
+    pub orchestrate: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -620,7 +626,7 @@ impl WorkHub {
             let r = self
                 .post(
                     "/tasks",
-                    json!({"title": p.title, "body": p.body, "parent": parent, "start": p.start, "autopilot": p.autopilot, "pipeline": p.pipeline}),
+                    json!({"title": p.title, "body": p.body, "parent": parent, "start": p.start, "autopilot": p.autopilot, "orchestrate": p.orchestrate, "pipeline": p.pipeline}),
                 )
                 .await?;
             let state = if p.start { "started" } else { "created as a draft" };
@@ -629,11 +635,11 @@ impl WorkHub {
         .await)
     }
 
-    #[tool(description = "Start a draft task (agents begin its first stage), optionally with all draft subtasks and/or in autopilot mode.")]
+    #[tool(description = "Start a draft task (agents begin its first stage), optionally with all draft subtasks and/or in autopilot mode, or as an orchestrated big task (orchestrate).")]
     async fn start_task(&self, Parameters(p): Parameters<StartTaskArgs>) -> ToolResult {
         out(async {
             let id = self.resolve(&p.task, Kind::Task).await?;
-            self.post(&format!("/tasks/{id}/start"), json!({"subtree": p.subtree, "autopilot": p.autopilot})).await
+            self.post(&format!("/tasks/{id}/start"), json!({"subtree": p.subtree, "autopilot": p.autopilot, "orchestrate": p.orchestrate})).await
         }
         .await)
     }

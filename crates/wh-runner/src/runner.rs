@@ -76,6 +76,11 @@ pub struct RunSpec {
     /// Fetch and merge this before the agent runs. The agent resolves conflicts and
     /// WorkHub commits the merge, so it needs no network or git write access.
     pub merge: Option<Merge>,
+    /// When the task branch does not exist yet, fetch `<remote>/<base>` and create the
+    /// branch from it instead of the local `base_ref`, so a new task starts from the
+    /// latest merged code (e.g. what earlier subtasks merged). Falls back to
+    /// `base_ref` when the fetch fails.
+    pub fetch_base: Option<Merge>,
     /// Pause instead of ending the stage when the agent's final message ends with
     /// `QUESTION:` lines. Only for callers that can [`Runner::resume`] it.
     pub pause_on_question: bool,
@@ -272,7 +277,19 @@ impl<R: AgentRuntime> Runner<R> {
         // `AgentDispatched` (and sent to the agent) describes the merge result.
         let mut prompt = spec.prompt.clone();
         let mut conflicts = Vec::new();
-        let mut setup = Worktree::create(&spec.repo, &spec.base_ref, &path, &branch).await;
+        let base_ref = match &spec.fetch_base {
+            Some(m) if !Worktree::branch_exists(&spec.repo, &branch).await => {
+                match Worktree::fetch_base(&spec.repo, &m.remote, &m.base).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!("fetching {}/{} failed, branching from {}: {e:#}", m.remote, m.base, spec.base_ref);
+                        spec.base_ref.clone()
+                    }
+                }
+            }
+            _ => spec.base_ref.clone(),
+        };
+        let mut setup = Worktree::create(&spec.repo, &base_ref, &path, &branch).await;
         if let (Ok(w), Some(m)) = (&setup, &spec.merge) {
             match w.merge(&m.remote, &m.base).await {
                 Ok(files) => {

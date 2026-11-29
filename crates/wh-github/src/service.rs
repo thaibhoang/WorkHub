@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Duration};
 use serde::Deserialize;
 use wh_core::{
     Actor, EventMeta, NewEvent, TaskId,
-    task::{CHANGES_REQUESTED, ExternalRef, FailedCheck, PrComment, TaskEvent, TaskSource, TaskState, TaskStatus},
+    task::{CHANGES_REQUESTED, ExternalRef, FailedCheck, MERGE_STAGE, PrComment, TaskEvent, TaskSource, TaskState, TaskStatus},
 };
 use wh_eventstore::{EventStore, ExpectedVersion, StoreError};
 use wh_factory::Factory;
@@ -186,8 +186,12 @@ impl GithubService {
         let events = self.store.read_stream(&task.stream_id()).await?;
         let mut state = TaskState::default();
         let mut decoded = Vec::with_capacity(events.len());
+        let mut pushed_at = None;
         for e in &events {
             let ev: TaskEvent = e.decode()?;
+            if matches!(ev, TaskEvent::TaskShipped { .. }) {
+                pushed_at = Some(e.recorded_at);
+            }
             state.apply(e.stream_version, ev.clone());
             decoded.push(ev);
         }
@@ -231,6 +235,9 @@ impl GithubService {
                 Observed::Closed { at } => TaskEvent::PrClosed { closed_at: at },
             });
         }
+        if let Some(ev) = self.auto_merge(&state, &decoded, &new, &view, pushed_at).await {
+            new.push(ev);
+        }
         if new.is_empty() {
             return Ok(Vec::new());
         }
@@ -243,6 +250,46 @@ impl GithubService {
             Err(StoreError::Conflict { .. }) => Ok(Vec::new()), // task moved on; next poll retries
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Merge the PR of an autopilot task once it is ready (`github.auto_merge`, see
+    /// [`poll::ready_to_merge`]). Returns `PrMerged`, or `TaskBlocked` at the
+    /// `merge` pseudo stage when GitHub refuses (branch protection, ...): resuming the
+    /// task ships it again, and the next poll retries.
+    async fn auto_merge(
+        &self,
+        state: &TaskState,
+        recorded: &[TaskEvent],
+        new: &[TaskEvent],
+        view: &PrView,
+        pushed_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Option<TaskEvent> {
+        let g = self.factory.github.as_ref()?;
+        if !g.auto_merge || !state.autopilot || state.benchmark.is_some() {
+            return None;
+        }
+        let mut after = state.clone();
+        for e in new {
+            after.apply(after.version + 1, e.clone());
+        }
+        let events: Vec<TaskEvent> = recorded.iter().chain(new).cloned().collect();
+        let since = pushed_at.map_or(Duration::ZERO, |t| (chrono::Utc::now() - t).to_std().unwrap_or_default());
+        if !poll::ready_to_merge(&after, &events, view, since) {
+            return None;
+        }
+        let pr = after.pr.as_ref()?;
+        let (n, method) = (pr.number.to_string(), format!("--{}", g.merge_method));
+        let args = ["pr", "merge", &n, "--repo", &pr.repo, &method, "--match-head-commit", &pr.commit];
+        Some(match self.gh.run(None, &args).await {
+            Ok(_) => {
+                tracing::info!(pr = pr.url, "auto-merged");
+                TaskEvent::PrMerged { merged_at: Some(chrono::Utc::now()), merged_by: Some("workhub".into()) }
+            }
+            Err(e) => TaskEvent::TaskBlocked {
+                stage: Some(MERGE_STAGE.into()),
+                reason: format!("automatic merge of {} failed: {e}", pr.url),
+            },
+        })
     }
 
     /// Inline comments of one review (best effort: empty on any error).

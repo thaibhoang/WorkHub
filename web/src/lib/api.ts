@@ -88,6 +88,8 @@ export interface TaskSummary {
   parent_id: string | null
   /** Gates and questions are decided by the autopilot agent. */
   autopilot: boolean
+  /** Driven by the orchestrator (its subtasks) instead of the pipeline. Missing from older servers. */
+  orchestrate?: boolean
   /** Total time spent waiting for answers that were given. */
   answer_wait_ms: number
   /** When the pending question was asked (only while `awaiting_input`). */
@@ -189,6 +191,10 @@ export interface TaskState {
   parent: string | null
   /** Gates and questions are decided by the autopilot agent. */
   autopilot: boolean
+  /** Driven by the orchestrator (its subtasks) instead of the pipeline. Missing from older servers. */
+  orchestrate?: boolean
+  /** The orchestrator's plan for its next rounds. */
+  orchestrator_plan?: string | null
   /** Questions an agent asked that wait for an answer; set only while `awaiting_input`. */
   pending_questions: { stage: string; session: string; questions: Question[] } | null
 }
@@ -632,7 +638,7 @@ export const api = {
   tasks: (status?: string) => request<TaskSummary[]>('GET', `/tasks?limit=1000${status ? `&status=${status}` : ''}`),
   task: (id: string) => request<TaskDetail>('GET', `/tasks/${id}`),
   inbox: () => request<Inbox>('GET', '/inbox'),
-  createTask: (b: { title: string; body?: string; pipeline?: boolean; parent?: string; start?: boolean; autopilot?: boolean }) =>
+  createTask: (b: { title: string; body?: string; pipeline?: boolean; parent?: string; start?: boolean; autopilot?: boolean; orchestrate?: boolean }) =>
     request<{ task_id: string; factory: string | null }>('POST', '/tasks', b),
   decideGate: (id: string, approved: boolean, comment?: string) =>
     request<{ message: string }>('POST', `/tasks/${id}/gate`, { approved, comment }),
@@ -642,8 +648,8 @@ export const api = {
   resume: (id: string, stage?: string, comment?: string) =>
     request<{ message: string }>('POST', `/tasks/${id}/resume`, { stage, comment }),
   cancel: (id: string, reason: string) => request<{ message: string }>('POST', `/tasks/${id}/cancel`, { reason }),
-  startTask: (id: string, subtree = false, autopilot = false) =>
-    request<{ message: string }>('POST', `/tasks/${id}/start`, { subtree, autopilot }),
+  startTask: (id: string, subtree = false, autopilot = false, orchestrate = false) =>
+    request<{ message: string }>('POST', `/tasks/${id}/start`, { subtree, autopilot, orchestrate }),
   moveTask: (id: string, parent: string | null) => request<{ message: string }>('POST', `/tasks/${id}/move`, { parent }),
   sessions: (limit = 100) => request<SessionDetail[]>('GET', `/sessions?limit=${limit}`),
   transcript: (id: string) => request<Transcript>('GET', `/sessions/${id}/transcript`),

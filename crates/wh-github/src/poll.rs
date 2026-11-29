@@ -213,6 +213,34 @@ pub fn observe(seen: &Seen, view: &PrView) -> Vec<Observed> {
     out
 }
 
+/// A PR with no checks at all is merged only this long after its push, so checks
+/// GitHub has not registered yet are not skipped.
+pub const NO_CHECKS_GRACE: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Whether an automatic merge may go ahead: the task waits on its PR (`state`, with
+/// this poll's events applied) with no pending feedback or conflict, the PR head is
+/// the commit WorkHub pushed, GitHub reports it mergeable, and its checks passed
+/// (`events`: the task stream, this poll included) or it has none and was pushed
+/// at least [`NO_CHECKS_GRACE`] ago.
+pub fn ready_to_merge(
+    state: &wh_core::task::TaskState,
+    events: &[TaskEvent],
+    view: &PrView,
+    since_push: std::time::Duration,
+) -> bool {
+    let Some(pr) = state.pr.as_ref().filter(|p| !p.closed) else { return false };
+    if state.status != wh_core::task::TaskStatus::Shipped || !state.pr_feedback.is_empty() || state.conflict.is_some() {
+        return false;
+    }
+    if !view.state.eq_ignore_ascii_case("OPEN") || view.head_ref_oid != pr.commit || !view.mergeable.eq_ignore_ascii_case("MERGEABLE") {
+        return false;
+    }
+    let passed = events.iter().any(|e| {
+        matches!(e, TaskEvent::PrChecksCompleted { commit, conclusion, .. } if *commit == pr.commit && conclusion == "success")
+    });
+    passed || (view.status_check_rollup.is_empty() && since_push >= NO_CHECKS_GRACE)
+}
+
 /// `(run id)` of a GitHub Actions job URL (`…/actions/runs/<run>/job/<job>`).
 pub fn actions_run_id(url: &str) -> Option<u64> {
     let rest = url.split("/actions/runs/").nth(1)?;
@@ -303,6 +331,55 @@ mod tests {
         assert!(matches!(observe(&seen, &merged)[..], [Observed::Merged { by: Some(ref b), .. }] if b == "bob"));
         assert!(observe(&Seen { closed: true, ..seen }, &merged).is_empty());
         assert_eq!(actions_run_id("https://github.com/a/b/actions/runs/123/job/456"), Some(123));
+    }
+
+    #[test]
+    fn auto_merge_waits_for_passing_checks_on_the_pushed_commit() {
+        use std::time::Duration;
+        use wh_core::task::{CHANGES_REQUESTED, TaskState};
+        let shipped = TaskEvent::TaskShipped {
+            repo: "a/b".into(),
+            pr_number: 1,
+            pr_url: "u".into(),
+            branch: "b".into(),
+            commit: "abc".into(),
+            created: true,
+        };
+        let checks = |commit: &str, conclusion: &str| TaskEvent::PrChecksCompleted {
+            commit: commit.into(),
+            conclusion: conclusion.into(),
+            failed: vec![],
+        };
+        let v = |mergeable: &str, checks: bool| {
+            let rollup = if checks { serde_json::json!([{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]) } else { serde_json::json!([]) };
+            view(serde_json::json!({"state": "OPEN", "headRefOid": "abc", "mergeable": mergeable, "statusCheckRollup": rollup}))
+        };
+        let ready = |events: Vec<TaskEvent>, view: &PrView, since: u64| {
+            let state = TaskState::fold((1..).zip(events.clone()));
+            ready_to_merge(&state, &events, view, Duration::from_secs(since))
+        };
+        let ok = vec![shipped.clone(), checks("abc", "success")];
+        assert!(ready(ok.clone(), &v("MERGEABLE", true), 0));
+        assert!(!ready(ok.clone(), &v("UNKNOWN", true), 0), "mergeability not computed yet");
+        assert!(!ready(vec![shipped.clone(), checks("old", "success")], &v("MERGEABLE", true), 999), "checks of another commit");
+        assert!(!ready(vec![shipped.clone(), checks("abc", "failure")], &v("MERGEABLE", true), 999));
+        assert!(!ready(vec![shipped.clone()], &v("MERGEABLE", true), 999), "checks still running");
+        assert!(!ready(vec![shipped.clone()], &v("MERGEABLE", false), 10), "no checks yet: wait in case they appear");
+        assert!(ready(vec![shipped.clone()], &v("MERGEABLE", false), 600), "a repository without CI");
+        let review = TaskEvent::PrReviewed {
+            review_id: "r".into(),
+            reviewer: "bob".into(),
+            state: CHANGES_REQUESTED.into(),
+            body: "no".into(),
+            comments: vec![],
+            submitted_at: None,
+        };
+        let mut changes = ok.clone();
+        changes.push(review);
+        assert!(!ready(changes, &v("MERGEABLE", true), 0), "requested changes go to a rework instead");
+        let mut moved = ok;
+        moved.push(TaskEvent::PrMerged { merged_at: None, merged_by: None });
+        assert!(!ready(moved, &v("MERGEABLE", true), 0));
     }
 
     #[test]

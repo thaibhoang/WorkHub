@@ -267,16 +267,22 @@ async fn create_task(
         }
         _ => None,
     };
+    if b.orchestrate && !b.start {
+        return Err(ApiError::bad_request("orchestrate is chosen when the task starts: set start too"));
+    }
     let t = NewTask {
         title: b.title,
         body: b.body,
         source: TaskSource::Web,
         factory: factory.clone(),
         parent: b.parent,
-        start: b.start,
-        autopilot: b.autopilot,
+        start: b.start && !b.orchestrate,
+        autopilot: b.autopilot && !b.orchestrate,
     };
     let task_id = commands::create_task(&s.store, user.actor(), t).await?;
+    if b.orchestrate {
+        commands::orchestrate(&s.store, user.actor(), task_id).await?;
+    }
     Ok((StatusCode::CREATED, Json(Created { task_id, factory })))
 }
 
@@ -382,6 +388,13 @@ async fn start_task(
     } else {
         serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid body: {e}")))?
     };
+    if b.orchestrate {
+        if b.subtree {
+            return Err(ApiError::bad_request("orchestrate starts only the task: the orchestrator starts its subtasks"));
+        }
+        commands::orchestrate(&s.store, user.actor(), parse_id(&id, "task")?).await?;
+        return Ok(ok("task started; the orchestrator plans and runs its subtasks"));
+    }
     let started = commands::activate(&s.store, user.actor(), parse_id(&id, "task")?, b.subtree, b.autopilot).await?;
     let mode = if b.autopilot { " on autopilot" } else { "" };
     Ok(ok(match started.len() {

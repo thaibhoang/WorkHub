@@ -131,6 +131,7 @@ impl Env {
             sandbox: Default::default(),
             env: Default::default(),
             merge: None,
+            fetch_base: None,
             pause_on_question: true,
         }
     }

@@ -8,6 +8,7 @@ pub mod drain;
 pub mod event;
 pub mod failure;
 pub mod ids;
+pub mod orchestrator;
 pub mod proposal;
 pub mod question;
 pub mod sandbox;
@@ -20,7 +21,7 @@ pub use event::{Actor, DomainEvent, EventMeta, NewEvent, RecordedEvent};
 pub use failure::FailureClass;
 pub use sandbox::{DockerSandbox, Sandbox};
 pub use ids::{
-    AutopilotId, BenchmarkRunId, FactoryId, ProposalId, RunId, ScoreId, SessionId, TaskId, ThreadId,
+    AutopilotId, BenchmarkRunId, FactoryId, OrchestratorId, ProposalId, RunId, ScoreId, SessionId, TaskId, ThreadId,
 };
 pub use question::{
     AUTO_ANSWER_USER, Answer, Question, check_answers, format_answers, parse_questions,

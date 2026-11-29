@@ -71,6 +71,7 @@ fn spec(repo: &Path, task: TaskId, base_ref: &str) -> RunSpec {
         sandbox: Default::default(),
         env: Default::default(),
         merge: None,
+        fetch_base: None,
     }
 }
 

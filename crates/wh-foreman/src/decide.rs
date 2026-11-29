@@ -1,4 +1,4 @@
-use wh_core::task::{CONFLICT_STAGE, SHIP_STAGE, StageOutcome, TaskEvent, TaskState, TaskStatus};
+use wh_core::task::{CONFLICT_STAGE, MERGE_STAGE, SHIP_STAGE, StageOutcome, TaskEvent, TaskState, TaskStatus};
 use wh_factory::Factory;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +19,10 @@ pub enum Action {
 /// what should happen next? `None` = wait (a stage is running, a gate is open, or
 /// the task is finished).
 pub fn decide(state: &TaskState, f: &Factory) -> Option<Action> {
+    // An orchestrated task runs no stages: the orchestrator drives its subtasks.
+    if state.orchestrate {
+        return None;
+    }
     // `AwaitingInput` waits for a human, whatever else lands on the stream.
     if matches!(state.status, TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::AwaitingInput { .. }) {
         return None;
@@ -78,6 +82,11 @@ pub fn decide(state: &TaskState, f: &Factory) -> Option<Action> {
             if target == SHIP_STAGE && f.stage(target).is_none() && ships(state, f) {
                 return Some(Action::Ship);
             }
+            // A failed automatic merge: pushing again finds the open PR and puts the
+            // task back to waiting on it, where the GitHub poller merges it.
+            if target == MERGE_STAGE && f.stage(target).is_none() && ships(state, f) {
+                return Some(Action::Ship);
+            }
             if state.conflict.is_some() && f.github.is_some() && (target == CONFLICT_STAGE || target == rework_stage(f)) {
                 return Some(resolve_conflict(state, f, comment.as_deref()));
             }
@@ -121,6 +130,7 @@ pub fn decide(state: &TaskState, f: &Factory) -> Option<Action> {
         | TaskEvent::PrConflicted { .. }
         | TaskEvent::PrMerged { .. }
         | TaskEvent::PrClosed { .. }
+        | TaskEvent::OrchestratorStepped { .. }
         | TaskEvent::TaskMoved { .. } => None,
     }
 }
@@ -309,13 +319,27 @@ mod tests {
         let runs = |a: Option<Action>| matches!(a, Some(Action::RunStage { stage, feedback: None }) if stage == "impl");
         assert_eq!(decide(&state(vec![created(true)]), &f), None);
         assert_eq!(decide(&state(vec![created(true), moved()]), &f), None);
-        assert!(runs(decide(&state(vec![created(true), TaskEvent::TaskActivated { autopilot: false }]), &f)));
+        assert!(runs(decide(&state(vec![created(true), TaskEvent::TaskActivated { autopilot: false, orchestrate: false }]), &f)));
         assert!(runs(decide(&state(vec![created(false)]), &f)));
         // A move landing before the foreman acted must not swallow the start.
         assert!(runs(decide(&state(vec![created(false), moved()]), &f)));
-        assert!(runs(decide(&state(vec![created(true), TaskEvent::TaskActivated { autopilot: false }, moved()]), &f)));
+        assert!(runs(decide(&state(vec![created(true), TaskEvent::TaskActivated { autopilot: false, orchestrate: false }, moved()]), &f)));
         let entered = TaskEvent::StageEntered { stage: "impl".into(), feedback: None, continuation: false };
         assert_eq!(decide(&state(vec![created(false), entered, moved()]), &f), None);
+    }
+
+    #[test]
+    fn orchestrated_tasks_run_no_stages_and_a_failed_merge_ships_again() {
+        let f = factory("{ repo: a/b }");
+        let activated = TaskEvent::TaskActivated { autopilot: true, orchestrate: true };
+        let resumed = TaskEvent::TaskResumed { stage: None, comment: None };
+        let blocked = TaskEvent::TaskBlocked { stage: None, reason: "x".into() };
+        assert_eq!(decide(&state(vec![activated.clone()]), &f), None);
+        assert_eq!(decide(&state(vec![activated, blocked, resumed]), &f), None);
+
+        let blocked = TaskEvent::TaskBlocked { stage: Some(MERGE_STAGE.into()), reason: "protected".into() };
+        let s = state(vec![shipped("c1"), blocked, TaskEvent::TaskResumed { stage: None, comment: None }]);
+        assert_eq!(decide(&s, &f), Some(Action::Ship));
     }
 
     #[test]

@@ -154,6 +154,7 @@ async fn run_stage(store: &EventStore, factory: &Factory, data: &Path, task: Tas
         sandbox: Default::default(),
         env: Default::default(),
         merge: None,
+        fetch_base: None,
     };
     runner.run(spec, |_| {}).await.unwrap().last().session_id
 }

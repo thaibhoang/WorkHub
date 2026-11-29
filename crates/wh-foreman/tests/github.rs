@@ -79,6 +79,9 @@ case "$1 $2" in
     echo "https://github.com/acme/demo/pull/7"
     echo '[{"number":7,"url":"https://github.com/acme/demo/pull/7"}]' > "$D/pr_list.json" ;;
   "pr view") cat "$D/pr_view.json" ;;
+  "pr merge")
+    if [ -f "$D/fail_merge" ]; then echo "Pull request is not mergeable: base branch policy prohibits the merge" >&2; exit 1; fi
+    echo "Merged" ;;
   "issue list") cat "$D/issues.json" 2>/dev/null || echo '[]' ;;
   "issue comment") ;;
   "run view") echo "test greet ... FAILED: expected hello" ;;
@@ -542,4 +545,86 @@ async fn closed_pr_blocks_the_task(pool: PgPool) {
     let state = fm.drive(task).await.unwrap();
     assert!(matches!(state.status, TaskStatus::Blocked { .. }));
     assert!(svc.sync_once().await.unwrap().recorded.is_empty(), "closed PRs are no longer polled");
+}
+
+
+async fn autopilot_task(store: &EventStore, title: &str) -> TaskId {
+    let task = TaskId::new();
+    let ev = TaskEvent::TaskCreated {
+        title: title.into(),
+        body: None,
+        source: TaskSource::Orchestrator,
+        factory: Some("gh-test".into()),
+        benchmark: None,
+        external_ref: None,
+        parent: None,
+        draft: false,
+        autopilot: true,
+    };
+    let meta = EventMeta::new(task.0, Actor::System { component: "test".into() });
+    store.append(&task.stream_id(), ExpectedVersion::NoStream, vec![NewEvent::from_domain(&ev, meta).unwrap()]).await.unwrap();
+    task
+}
+
+fn green(commit: &str) -> serde_json::Value {
+    serde_json::json!({
+        "state": "OPEN", "headRefOid": commit, "mergeable": "MERGEABLE", "baseRefName": "main", "reviews": [],
+        "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+    })
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn autopilot_task_starts_from_the_latest_remote_code_and_merges_itself(pool: PgPool) {
+    let env = setup("github: { repo: acme/demo, auto_merge: true, merge_method: squash }");
+    let store = EventStore::new(pool.clone());
+    // An earlier subtask was merged on GitHub: the remote main has it, the local main does not.
+    let other = env._dir.path().join("other");
+    git(env._dir.path(), &["clone", "-q", env.remote.to_str().unwrap(), other.to_str().unwrap()]);
+    std::fs::write(other.join("earlier.txt"), "merged before").unwrap();
+    git(&other, &["add", "."]);
+    git(&other, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "earlier subtask"]);
+    git(&other, &["push", "-q", "origin", "main"]);
+
+    let task = autopilot_task(&store, "Next subtask").await;
+    let state = foreman(&store, &env).drive(task).await.unwrap();
+    assert_eq!(state.status, TaskStatus::Shipped);
+    let pr = state.pr.clone().unwrap();
+    let branch = wh_core::task::task_branch(task);
+    assert_eq!(git(&env.remote, &["show", &format!("{branch}:earlier.txt")]), "merged before", "branched from the fetched remote main");
+
+    // CI passed on the pushed commit: the poller merges the PR itself.
+    let svc = GithubService::new(store.clone(), env.factory.clone(), env.gh()).unwrap();
+    env.write("pr_view.json", green(&pr.commit));
+    let r = svc.sync_once().await.unwrap();
+    assert_eq!(r.recorded, vec![(task, vec!["PrChecksCompleted", "PrMerged"])], "{r:?}");
+    assert!(env.calls().contains(&format!("pr merge 7 --repo acme/demo --squash --match-head-commit {}", pr.commit)), "{}", env.calls());
+    let state = wh_api::commands::load_task(&store, task).await.unwrap();
+    assert_eq!(state.status, TaskStatus::Done);
+    assert!(svc.sync_once().await.unwrap().recorded.is_empty(), "merged once");
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn a_refused_auto_merge_blocks_and_resuming_merges_again(pool: PgPool) {
+    let env = setup("github: { repo: acme/demo, auto_merge: true }");
+    let store = EventStore::new(pool.clone());
+    let task = autopilot_task(&store, "Protected").await;
+    let mut fm = foreman(&store, &env);
+    let pr = fm.drive(task).await.unwrap().pr.unwrap();
+    let svc = GithubService::new(store.clone(), env.factory.clone(), env.gh()).unwrap();
+
+    std::fs::write(env.gh_dir.join("fail_merge"), "").unwrap();
+    env.write("pr_view.json", serde_json::json!({"state": "OPEN", "headRefOid": pr.commit, "mergeable": "UNKNOWN", "statusCheckRollup": []}));
+    assert!(svc.sync_once().await.unwrap().recorded.is_empty(), "not mergeable yet, no checks yet");
+    env.write("pr_view.json", green(&pr.commit));
+    svc.sync_once().await.unwrap();
+    let state = wh_api::commands::load_task(&store, task).await.unwrap();
+    assert!(matches!(&state.status, TaskStatus::Blocked { reason } if reason.contains("policy prohibits")), "{:?}", state.status);
+    assert_eq!(state.blocked_stage.as_deref(), Some("merge"));
+    assert!(svc.sync_once().await.unwrap().recorded.is_empty(), "blocked: no retry until resumed");
+
+    std::fs::remove_file(env.gh_dir.join("fail_merge")).unwrap();
+    wh_api::commands::resume(&store, wh_api::commands::local_user(), task, None, None).await.unwrap();
+    assert_eq!(fm.drive(task).await.unwrap().status, TaskStatus::Shipped, "resume ships again, no stage runs");
+    let r = svc.sync_once().await.unwrap();
+    assert_eq!(r.recorded, vec![(task, vec!["PrMerged"])], "{r:?}");
 }

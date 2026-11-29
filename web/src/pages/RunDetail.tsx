@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, Bot, Check, ChevronRight, FolderTree, Play, Plus, X } from 'lucide-react'
+import { ArrowLeft, Bot, Check, ChevronRight, FolderTree, Play, Plus, Workflow, X } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useParams } from 'react-router'
 import { toast } from 'sonner'
@@ -87,7 +87,7 @@ export default function RunDetail() {
         description={
           <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <TaskStatusBadge status={state.status} />
-            {state.autopilot ? <AutopilotBadge /> : null}
+            {state.orchestrate ? <OrchestratedBadge /> : state.autopilot ? <AutopilotBadge /> : null}
             <span className="font-mono">{shortId(id)}</span>
             <span>{task?.factory ?? 'manual task'}</span>
             <span className="tabular-nums">{fmtUsd(cost)} · {sessions.length} sessions</span>
@@ -124,10 +124,11 @@ export default function RunDetail() {
           . Gates are approved automatically, and this task is left out of the live metrics and the improver.
         </p>
       ) : null}
-      {pipeline ? <PipelineStrip factory={pipeline} detail={data} /> : null}
+      {pipeline && !state.orchestrate ? <PipelineStrip factory={pipeline} detail={data} /> : null}
       <ActionPanel key={id} id={id} detail={data} factory={pipeline} />
       <PrPanel detail={data} />
       <AutopilotPanel runs={data.autopilot ?? []} />
+      <OrchestratorPanel detail={data} />
       {task?.benchmark_run ? null : <Subtasks id={id} title={title} detail={data} />}
 
       <Tabs defaultValue="timeline" className="mt-6">
@@ -263,6 +264,7 @@ function ActionPanel({ id, detail, factory }: { id: string; detail: TaskDetail; 
   const reset = () => setComment('')
   const [autopilot, setAutopilot] = useState(false)
   const start = useCommand(id, (subtree: boolean) => api.startTask(id, subtree, autopilot))
+  const orchestrate = useCommand(id, (_: null) => api.startTask(id, false, false, true))
   // The autopilot run for the request the task is waiting on (it decides by request version).
   const requestVersion = [...detail.events].reverse().find((e) => e.type === 'GateRequested')?.stream_version
   // Older servers do not send `autopilot`.
@@ -395,7 +397,20 @@ function ActionPanel({ id, detail, factory }: { id: string; detail: TaskDetail; 
                 <Play /> Start with subtasks{autopilot ? ' on autopilot' : ''}
               </Button>
             ) : null}
+            {factory ? (
+              <Button variant="secondary" onClick={() => orchestrate.mutate(null)} disabled={orchestrate.isPending}>
+                <Workflow /> Orchestrate
+              </Button>
+            ) : null}
           </div>
+          {factory ? (
+            <p className="text-xs text-muted-foreground">
+              <span className="font-medium">Orchestrate</span> treats it as a big task: it runs no pipeline itself. An
+              orchestrator agent plans its subtasks (using the drafts below and creating what is missing), starts them on
+              autopilot in dependency order, each from the latest merged code, resumes or replaces blocked ones, and
+              completes it once everything is merged.
+            </p>
+          ) : null}
         </CardContent>
       </Card>
     )
@@ -410,8 +425,8 @@ function ActionPanel({ id, detail, factory }: { id: string; detail: TaskDetail; 
         </CardHeader>
         <CardContent className="grid gap-4">
           {state.blocked_reason ? <Summary text={state.blocked_reason} /> : null}
-          <div className="grid gap-4 sm:grid-cols-[12rem_1fr]">
-            <div className="grid content-start gap-2">
+          <div className={cn('grid gap-4', !state.orchestrate && 'sm:grid-cols-[12rem_1fr]')}>
+            <div className={cn('grid content-start gap-2', state.orchestrate && 'hidden')}>
               <Label>Restart at</Label>
               <Select value={stage || '__default'} onValueChange={(v) => setStage(v === '__default' ? '' : v)}>
                 <SelectTrigger className="w-full">
@@ -444,6 +459,76 @@ function ActionPanel({ id, detail, factory }: { id: string; detail: TaskDetail; 
     )
   }
   return null
+}
+
+function OrchestratedBadge() {
+  return (
+    <span
+      className="inline-flex items-center gap-1 rounded-md border border-info/50 px-1.5 py-0.5 text-xs text-info"
+      title="Runs no pipeline itself: the orchestrator plans, creates and starts its subtasks"
+    >
+      <Workflow className="size-3.5" /> orchestrated
+    </span>
+  )
+}
+
+/** The orchestrator's plan and what each of its rounds did (orchestrated tasks only). */
+function OrchestratorPanel({ detail }: { detail: TaskDetail }) {
+  const { state, children } = detail
+  const steps = detail.events.filter((e) => e.type === 'OrchestratorStepped')
+  if (!state.orchestrate) return null
+  const title = (tid: string) => children.find((c) => c.task_id === tid)?.title ?? shortId(tid)
+  const list = (label: string, ids: string[] | undefined) =>
+    ids?.length ? (
+      <span>
+        {label}{' '}
+        {ids.map((t, i) => (
+          <span key={t}>
+            {i ? ', ' : ''}
+            <Link to={`/runs/${t}`} className="hover:underline">
+              {title(t)}
+            </Link>
+          </span>
+        ))}
+      </span>
+    ) : null
+  return (
+    <Card className="mt-4">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Workflow className="size-4" /> Orchestrator
+        </CardTitle>
+        <CardDescription>
+          {steps.length
+            ? `${steps.length} round${steps.length === 1 ? '' : 's'} so far. It runs again whenever a subtask is merged, finishes, is blocked or cancelled.`
+            : state.status === 'draft'
+              ? 'Not started.'
+              : 'Planning the subtasks…'}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-4">
+        {state.orchestrator_plan ? (
+          <div className="grid gap-1">
+            <Label>Plan</Label>
+            <Summary text={state.orchestrator_plan} />
+          </div>
+        ) : null}
+        {[...steps].reverse().map((e, i) => (
+          <div key={e.event_id} className="grid gap-1 border-t pt-3 text-sm">
+            <div className="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
+              <span className="font-medium text-foreground">Round {steps.length - i}</span>
+              <span>{new Date(e.recorded_at).toLocaleString()}</span>
+              {list('created', e.payload.created)}
+              {list('started', e.payload.started)}
+              {list('resumed', e.payload.resumed)}
+              {list('cancelled', e.payload.cancelled)}
+            </div>
+            <Summary text={e.payload.summary ?? ''} />
+          </div>
+        ))}
+      </CardContent>
+    </Card>
+  )
 }
 
 function AutopilotBadge() {
