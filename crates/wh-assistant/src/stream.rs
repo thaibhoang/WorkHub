@@ -8,6 +8,12 @@ pub const TOOL_PREFIX: &str = "mcp__workhub__";
 /// Longest tool output kept on an event.
 pub const MAX_OUTPUT: usize = 4000;
 
+/// Whether this is an `assistant` message with a text block (even a blank one).
+pub fn has_text(msg: &Value) -> bool {
+    msg["type"] == "assistant"
+        && msg["message"]["content"].as_array().is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "text"))
+}
+
 /// Events for one `assistant` or `user` message (anything else: none).
 pub fn events(msg: &Value) -> Vec<AssistantEvent> {
     let blocks = msg["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();

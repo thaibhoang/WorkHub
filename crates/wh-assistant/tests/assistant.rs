@@ -6,7 +6,8 @@ use std::{
 
 use serde_json::json;
 use sqlx::PgPool;
-use wh_assistant::{AssistantService, Config, Dispatch, McpLaunch, commands};
+use tokio::sync::broadcast::{self, error::TryRecvError};
+use wh_assistant::{AssistantService, Config, Dispatch, Hub, Live, McpLaunch, commands};
 use wh_core::{
     Actor, FailureClass, ThreadId,
     assistant::{AssistantEvent, ThreadState},
@@ -25,6 +26,30 @@ struct Fake {
     lose_sessions: bool,
     /// Take this long (to be stopped).
     slow: bool,
+    /// Report a piece of text before anything else happens.
+    stream: bool,
+    /// End with a failure and no messages.
+    fail: bool,
+}
+
+fn piece(text: &str) -> Signal {
+    Signal::TextDelta { index: 0, text: text.into() }
+}
+
+fn delta(text: &str) -> Live {
+    Live::Delta { index: 0, text: text.into() }
+}
+
+/// Everything a receiver got; the channel must be closed after it.
+fn drain(rx: &mut broadcast::Receiver<Live>) -> Vec<Live> {
+    let mut out = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(m) => out.push(m),
+            Err(TryRecvError::Closed) => return out,
+            Err(e) => panic!("channel left open: {e:?} after {out:?}"),
+        }
+    }
 }
 
 impl AgentRuntime for Fake {
@@ -36,6 +61,12 @@ impl AgentRuntime for Fake {
         let cfg = std::fs::read_to_string(req.mcp_config.as_ref().unwrap()).unwrap_or_default();
         self.seen.lock().unwrap().push((req.clone(), cfg));
         let n = self.seen.lock().unwrap().len();
+        if self.stream {
+            tx.send(piece("Noth")).unwrap();
+        }
+        if self.fail {
+            return Outcome::failed(FailureClass::Unknown, "boom", false, Duration::ZERO);
+        }
         if self.lose_sessions && matches!(req.session, SessionMode::Resume(_)) {
             return Outcome::failed(FailureClass::SessionLost, "No conversation found", false, Duration::ZERO);
         }
@@ -51,6 +82,9 @@ impl AgentRuntime for Fake {
             {"type": "tool_result", "tool_use_id": "tu", "content": "{\"blocked\":[]}"},
         ]}})))
         .unwrap();
+        if self.stream {
+            tx.send(piece("ing")).unwrap();
+        }
         tx.send(Signal::Message(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Nothing is blocked."}]}})))
             .unwrap();
         Outcome {
@@ -189,6 +223,84 @@ async fn stop_aborts_a_running_turn(pool: PgPool) {
     assert!(!commands::stop(&store, thai(), id).await.unwrap(), "nothing left to stop");
     // The thread takes messages again.
     commands::post(&store, thai(), id, "again").await.unwrap();
+}
+
+/// A thread whose turn is waiting, followed before the service runs it.
+async fn followed(store: &EventStore, hub: &Hub) -> (ThreadId, i64, broadcast::Receiver<Live>) {
+    let id = commands::create(store, thai(), None, Some("What is blocked?".into())).await.unwrap();
+    let turn = state(store, id).await.running.unwrap();
+    (id, turn, hub.subscribe(id, turn).1)
+}
+
+fn service(store: &EventStore, fake: Fake, dir: &std::path::Path, hub: &Hub, dispatch: Dispatch) -> AssistantService<Fake> {
+    AssistantService::new(store.clone(), fake, config(dir), dispatch).with_hub(hub.clone())
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn hub_gets_the_text_then_a_reset_and_closes(pool: PgPool) {
+    let store = EventStore::new(pool);
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::default();
+    let fake = Fake { stream: true, ..Default::default() };
+    let mut svc = service(&store, fake.clone(), tmp.path(), &hub, Dispatch::Inline);
+    let (id, turn, mut rx) = followed(&store, &hub).await;
+    Subscription::new(store.clone()).catch_up(&mut svc).await.unwrap();
+
+    assert_eq!(drain(&mut rx), vec![delta("Noth"), delta("ing"), Live::Reset]);
+    assert!(!hub.is_open(id, turn));
+    assert!(fake.seen.lock().unwrap()[0].0.partial_messages);
+    assert_eq!(events(&store, id).await.len(), 7, "deltas are not recorded");
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn hub_closes_after_a_failed_turn(pool: PgPool) {
+    let store = EventStore::new(pool);
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::default();
+    let fake = Fake { stream: true, fail: true, ..Default::default() };
+    let mut svc = service(&store, fake, tmp.path(), &hub, Dispatch::Inline);
+    let (id, turn, mut rx) = followed(&store, &hub).await;
+    Subscription::new(store.clone()).catch_up(&mut svc).await.unwrap();
+
+    assert_eq!(drain(&mut rx), vec![delta("Noth"), Live::Reset]);
+    assert!(!hub.is_open(id, turn));
+    assert!(matches!(events(&store, id).await.last(), Some(AssistantEvent::TurnFailed { .. })));
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn hub_resets_between_a_lost_session_and_its_replay(pool: PgPool) {
+    let store = EventStore::new(pool);
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::default();
+    let fake = Fake { stream: true, lose_sessions: true, ..Default::default() };
+    let mut svc = service(&store, fake, tmp.path(), &hub, Dispatch::Inline);
+    let (id, _, _) = followed(&store, &hub).await;
+    Subscription::new(store.clone()).catch_up(&mut svc).await.unwrap();
+    commands::post(&store, thai(), id, "second").await.unwrap();
+    let turn = state(&store, id).await.running.unwrap();
+    let (_, mut rx) = hub.subscribe(id, turn);
+    Subscription::new(store.clone()).catch_up(&mut svc).await.unwrap();
+
+    assert_eq!(drain(&mut rx), vec![delta("Noth"), Live::Reset, delta("Noth"), delta("ing"), Live::Reset]);
+    assert!(!hub.is_open(id, turn));
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn hub_closes_when_a_turn_is_stopped(pool: PgPool) {
+    let store = EventStore::new(pool);
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::default();
+    let fake = Fake { stream: true, slow: true, ..Default::default() };
+    let mut svc = service(&store, fake, tmp.path(), &hub, Dispatch::Spawn);
+    let (id, turn, mut rx) = followed(&store, &hub).await;
+    Subscription::new(store.clone()).catch_up(&mut svc).await.unwrap();
+    // `slow` sleeps before anything but the first piece.
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Ok(delta("Noth")));
+
+    commands::stop(&store, thai(), id).await.unwrap();
+    Subscription::new(store.clone()).catch_up(&mut svc).await.unwrap();
+    assert!(!hub.is_open(id, turn));
+    assert_eq!(drain(&mut rx), vec![]);
 }
 
 #[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]

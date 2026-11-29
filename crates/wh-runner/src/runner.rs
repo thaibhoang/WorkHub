@@ -405,6 +405,7 @@ impl<R: AgentRuntime> Runner<R> {
             session: mode,
             mcp_config: None,
             append_system_prompt: None,
+            partial_messages: false,
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -599,7 +600,7 @@ impl<'a> Recorder<'a> {
             Signal::Ready { runtime_session_id, model } => SessionEvent::AgentRuntimeReady { runtime_session_id, model },
             Signal::ToolCalled { tool, ok, duration_ms } => SessionEvent::AgentToolCalled { tool, ok, duration_ms },
             // The transcript file keeps the conversation; the event log does not.
-            Signal::Message(_) => return Ok(()),
+            Signal::Message(_) | Signal::TextDelta { .. } => return Ok(()),
         })
         .await
     }

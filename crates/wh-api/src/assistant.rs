@@ -1,13 +1,25 @@
 //! `/api/assistant`: chat threads with the WorkHub assistant (`wh-assistant`).
 //! Every thread belongs to the user who started it; others get 404.
 
+use std::{collections::VecDeque, convert::Infallible};
+
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
+use futures_util::{StreamExt, stream::BoxStream};
 use serde::{Deserialize, Serialize};
-use wh_assistant::commands::{self as cmd, CommandError};
+use serde_json::json;
+use tokio::sync::broadcast::{self, error::RecvError};
+use wh_assistant::{
+    Hub, Live,
+    commands::{self as cmd, CommandError},
+};
 use wh_core::{ThreadId, assistant::ThreadState};
 use wh_metrics::assistant::{self as threads, ThreadRow};
 
@@ -118,6 +130,73 @@ pub async fn get(
         events: events.iter().map(EventDto::from).collect(),
         assistant: s.assistant,
     }))
+}
+
+fn sse(events: BoxStream<'static, Result<Event, Infallible>>) -> Response {
+    Sse::new(events).keep_alive(KeepAlive::default()).into_response()
+}
+
+/// The running turn's text as it is written: `delta` {index, text} and `reset`
+/// (drop the partial text). Ends when the turn does, at once if none is running.
+pub async fn stream(
+    State(s): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id: ThreadId = parse_id(&id, "thread")?;
+    let (state, _) = cmd::load(&s.store, id, &user.name).await?;
+    let idle = || sse(futures_util::stream::empty().boxed());
+    let Some(turn) = state.running.filter(|_| s.assistant) else { return Ok(idle()) };
+    let (snapshot, rx) = s.assistant_hub.subscribe(id, turn);
+    // The turn may have ended before we subscribed: nothing would close the channel.
+    let (state, _) = cmd::load(&s.store, id, &user.name).await?;
+    if state.running != Some(turn) {
+        s.assistant_hub.close(id, turn);
+        return Ok(idle());
+    }
+    let follow = Follow { hub: s.assistant_hub.clone(), id, turn, pending: snapshot.into(), rx: Some(rx) };
+    let events = futures_util::stream::unfold(follow, |mut f| async move {
+        let live = f.next().await?;
+        Some((Ok(sse_event(live)), f))
+    });
+    Ok(sse(events.boxed()))
+}
+
+fn sse_event(live: Live) -> Event {
+    match live {
+        Live::Delta { index, text } => Event::default().event("delta").data(json!({"index": index, "text": text}).to_string()),
+        Live::Reset => Event::default().event("reset").data("{}"),
+    }
+}
+
+/// One client's place in a turn's live text.
+struct Follow {
+    hub: Hub,
+    id: ThreadId,
+    turn: i64,
+    /// A snapshot still to be sent.
+    pending: VecDeque<Live>,
+    rx: Option<broadcast::Receiver<Live>>,
+}
+
+impl Follow {
+    async fn next(&mut self) -> Option<Live> {
+        if let Some(live) = self.pending.pop_front() {
+            return Some(live);
+        }
+        match self.rx.as_mut()?.recv().await {
+            Ok(live) => Some(live),
+            Err(RecvError::Closed) => None,
+            // Never skip silently: start over from the text so far.
+            Err(RecvError::Lagged(_)) => {
+                match self.hub.resubscribe(self.id, self.turn) {
+                    Some((snapshot, rx)) => (self.pending, self.rx) = (snapshot.into(), Some(rx)),
+                    None => self.rx = None,
+                }
+                Some(Live::Reset)
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]

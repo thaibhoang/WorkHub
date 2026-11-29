@@ -662,6 +662,7 @@ async fn main() -> Result<()> {
                 auth: wh_api::auth::AuthConfig::acting_as(user, Some(via)),
                 self_update: wh_api::system::SelfUpdate::Disabled("not offered over MCP".into()),
                 assistant: false,
+                assistant_hub: Default::default(),
             };
             // A shared secret lets the assistant's UI confirm actions this server asked about.
             let confirm = match std::env::var("WH_MCP_SECRET") {
@@ -1114,7 +1115,9 @@ orchestrator: model {}  budget ${}  at most {} running, {} subtasks, {} resumes 
                 auth: wh_api::auth::AuthConfig::new(auth, public_url, trust_proxy),
                 self_update,
                 assistant: !no_assistant,
+                assistant_hub: Default::default(),
             };
+            let assistant_hub = state.assistant_hub.clone();
             let assistant_cfg = wh_assistant::Config {
                 model: Some(assistant_model),
                 budget_usd: assistant_budget,
@@ -1135,7 +1138,7 @@ orchestrator: model {}  budget ${}  at most {} running, {} subtasks, {} resumes 
                     ]),
                 },
             };
-            let assistant = run_assistant(&store, assistant_cfg, claude_bin.clone(), !no_assistant);
+            let assistant = run_assistant(&store, assistant_cfg, assistant_hub, claude_bin.clone(), !no_assistant);
             println!("WorkHub on http://{addr}  (Ctrl+C to stop)");
             let api = wh_api::serve(addr, state, web_dir, ctrl_c());
             let pipeline = async {
@@ -1429,12 +1432,18 @@ async fn run_restart_on_merge(
 
 /// Chat assistant until Ctrl+C: settle turns a previous process left running, then
 /// answer messages as they arrive.
-async fn run_assistant(store: &EventStore, cfg: wh_assistant::Config, claude_bin: PathBuf, enabled: bool) -> Result<()> {
+async fn run_assistant(
+    store: &EventStore,
+    cfg: wh_assistant::Config,
+    hub: wh_assistant::Hub,
+    claude_bin: PathBuf,
+    enabled: bool,
+) -> Result<()> {
     if !enabled {
         return Ok(());
     }
     println!("assistant: {} (budget ${} per answer)", cfg.model.as_deref().unwrap_or("default model"), cfg.budget_usd);
-    let mut svc = wh_assistant::AssistantService::new(store.clone(), ClaudeCode::new(claude_bin), cfg, wh_assistant::Dispatch::Spawn);
+    let mut svc = wh_assistant::AssistantService::new(store.clone(), ClaudeCode::new(claude_bin), cfg, wh_assistant::Dispatch::Spawn).with_hub(hub);
     svc.start_from_head_if_new().await?;
     for t in svc.recover().await? {
         println!("assistant: thread {t} was interrupted by the restart");
@@ -1791,7 +1800,7 @@ async fn run_agent(store: &EventStore, a: RunArgs) -> Result<()> {
             Signal::ToolCalled { tool, ok, duration_ms } => {
                 println!("  {} {tool} ({})", if *ok { "✓" } else { "✗" }, fmt_ms(*duration_ms as f64))
             }
-            Signal::Message(_) => {}
+            Signal::Message(_) | Signal::TextDelta { .. } => {}
         })
         .await?;
     wh_metrics::catch_up_all(store).await?;

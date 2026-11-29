@@ -45,6 +45,8 @@ pub struct AgentRequest {
     pub mcp_config: Option<PathBuf>,
     /// Appended to the runtime's system prompt.
     pub append_system_prompt: Option<String>,
+    /// Report the text as it is written ([`Signal::TextDelta`]).
+    pub partial_messages: bool,
 }
 
 /// Live progress reported while the session runs.
@@ -62,6 +64,10 @@ pub enum Signal {
     /// A raw `assistant` or `user` message of the conversation (text, tool calls and
     /// their results), for consumers that show the conversation as it happens.
     Message(serde_json::Value),
+    /// A piece of text of the message being written (only with
+    /// [`AgentRequest::partial_messages`]). `index` is the content block's index
+    /// within that message. The whole text still arrives as a `Message`.
+    TextDelta { index: u64, text: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]

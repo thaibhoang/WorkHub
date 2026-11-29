@@ -9,11 +9,14 @@
 //! over SSE), then `TurnCompleted` / `TurnFailed`. `TurnStopRequested` aborts
 //! the turn (killing the process) and appends `TurnStopped`.
 //!
+//! Text still being written is only published in memory ([`live::Hub`]).
+//!
 //! Turns run in the process that consumes the events (`wh serve`); on startup
 //! [`AssistantService::recover`] fails turns a previous process left running.
 //! Assistant cost is not part of the pipeline metrics (its own streams).
 
 pub mod commands;
+pub mod live;
 pub mod prompt;
 pub mod stream;
 
@@ -33,6 +36,8 @@ use wh_core::{
 };
 use wh_eventstore::{EventHandler, EventStore, ExpectedVersion};
 use wh_runner::{AgentRequest, AgentRuntime, Outcome, OutcomeStatus, SessionMode, Signal};
+
+pub use live::{Hub, Live};
 
 /// Consumer name (checkpoint key).
 pub const CONSUMER: &str = "assistant";
@@ -80,11 +85,19 @@ struct Inner<R> {
     runtime: R,
     cfg: Config,
     running: Mutex<HashMap<ThreadId, (AbortHandle, Instant)>>,
+    hub: Hub,
 }
 
 impl<R: AgentRuntime + 'static> AssistantService<R> {
     pub fn new(store: EventStore, runtime: R, cfg: Config, dispatch: Dispatch) -> Self {
-        Self { inner: Arc::new(Inner { store, runtime, cfg, running: Mutex::new(HashMap::new()) }), dispatch }
+        let (running, hub) = (Mutex::new(HashMap::new()), Hub::default());
+        Self { inner: Arc::new(Inner { store, runtime, cfg, running, hub }), dispatch }
+    }
+
+    /// Publish the text of running turns to `hub` (call right after [`Self::new`]).
+    pub fn with_hub(mut self, hub: Hub) -> Self {
+        Arc::get_mut(&mut self.inner).expect("no turn has started yet").hub = hub;
+        self
     }
 
     /// On the very first start, skip the history (old turns are settled by [`Self::recover`]).
@@ -119,6 +132,10 @@ impl<R: AgentRuntime + 'static> AssistantService<R> {
                 runtime_session_id: None,
             };
             self.inner.append(id, &[ev]).await?;
+            // A client may have connected before this ran.
+            if let Some(turn) = state.running {
+                self.inner.hub.close(id, turn);
+            }
             out.push(id);
         }
         Ok(out)
@@ -144,6 +161,7 @@ impl<R: AgentRuntime + 'static> AssistantService<R> {
                 }
                 let inner = self.inner.clone();
                 let task = tokio::spawn(async move {
+                    let turn = state.running;
                     if let Err(e) = inner.clone().turn(id, state).await {
                         tracing::error!(thread = %id, "assistant turn: {e:#}");
                         let ev = AssistantEvent::TurnFailed {
@@ -154,6 +172,10 @@ impl<R: AgentRuntime + 'static> AssistantService<R> {
                             runtime_session_id: None,
                         };
                         let _ = inner.append(id, &[ev]).await;
+                        // Again: a client may have reopened it before that append.
+                        if let Some(turn) = turn {
+                            inner.hub.close(id, turn);
+                        }
                     }
                     inner.running.lock().expect("lock").remove(&id);
                 });
@@ -177,7 +199,12 @@ impl<R: AgentRuntime + 'static> AssistantService<R> {
             // Not running here (this process restarted, or Inline): just settle it.
             None => 0,
         };
-        self.inner.append(id, &[AssistantEvent::TurnStopped { duration_ms }]).await
+        self.inner.append(id, &[AssistantEvent::TurnStopped { duration_ms }]).await?;
+        // After the append, so a client that reconnects meanwhile is closed too.
+        if let Some(turn) = state.running {
+            self.inner.hub.close(id, turn);
+        }
+        Ok(())
     }
 }
 
@@ -210,6 +237,8 @@ impl<R: AgentRuntime + 'static> Inner<R> {
     /// Run one turn to its end and record it. `Err` only for WorkHub-side problems.
     async fn turn(self: Arc<Self>, id: ThreadId, state: ThreadState) -> anyhow::Result<()> {
         let t0 = Instant::now();
+        let turn = state.running.context("no turn is running")?;
+        let _open = self.hub.open(id, turn); // closed however this ends
         let dir = self.cfg.data_dir.join("assistant").join(id.to_string());
         let transcripts = self.cfg.data_dir.join("transcripts");
         tokio::fs::create_dir_all(&dir).await.context("create assistant workdir")?;
@@ -218,7 +247,7 @@ impl<R: AgentRuntime + 'static> Inner<R> {
         write_private(&mcp_path, &self.mcp_config(id, &state.user)).await?;
         let prompt = state.last_user_text.clone().unwrap_or_default();
         let session = state.runtime_session_id.clone().map(SessionMode::Resume).unwrap_or(SessionMode::Persist);
-        let transcript = transcripts.join(format!("assistant-{id}-{}.jsonl", state.running.unwrap_or(0)));
+        let transcript = transcripts.join(format!("assistant-{id}-{turn}.jsonl"));
 
         let mut run = self.run_once(id, &state, prompt, session.clone(), &dir, &mcp_path, &transcript).await;
         if matches!(&run.0.status, OutcomeStatus::Failed { class: FailureClass::SessionLost, .. }) {
@@ -226,6 +255,7 @@ impl<R: AgentRuntime + 'static> Inner<R> {
             let history: Vec<AssistantEvent> =
                 self.store.read_stream(&id.stream_id()).await?.iter().filter_map(|e| e.decode().ok()).collect();
             let prompt = prompt::replay_prompt(&history);
+            self.hub.reset(id, turn);
             run = self.run_once(id, &state, prompt, SessionMode::Persist, &dir, &mcp_path, &transcript).await;
         }
         let _ = tokio::fs::remove_file(&mcp_path).await; // holds the database URL
@@ -251,7 +281,11 @@ impl<R: AgentRuntime + 'static> Inner<R> {
                 runtime_session_id: sid.filter(|_| class != FailureClass::SessionLost),
             },
         });
-        self.append(id, &evs).await
+        let appended = self.append(id, &evs).await;
+        if !replied {
+            self.hub.reset(id, turn);
+        }
+        appended
     }
 
     /// One runtime run, appending messages as they arrive. Returns the outcome, the
@@ -284,7 +318,9 @@ impl<R: AgentRuntime + 'static> Inner<R> {
             session,
             mcp_config: Some(mcp_path.to_owned()),
             append_system_prompt: Some(prompt::system_prompt(&state.user, &today)),
+            partial_messages: true,
         };
+        let turn = state.running.unwrap_or_default(); // `turn` checked it
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let forward = async {
             let (mut sid, mut replied) = (None, false);
@@ -299,7 +335,12 @@ impl<R: AgentRuntime + 'static> Inner<R> {
                         {
                             tracing::warn!(thread = %id, "assistant: cannot record a message: {e:#}");
                         }
+                        // After the append (recorded or not): its partial text is over.
+                        if stream::has_text(&msg) {
+                            self.hub.reset(id, turn);
+                        }
                     }
+                    Signal::TextDelta { index, text } => self.hub.delta(id, turn, index, &text),
                     Signal::ToolCalled { .. } => {}
                 }
             }
