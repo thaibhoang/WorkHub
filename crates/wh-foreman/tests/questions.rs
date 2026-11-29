@@ -26,7 +26,7 @@ struct Fake {
     asks: usize,
     /// Prompt of every implement turn, with whether it resumed a conversation.
     turns: Arc<Mutex<Vec<(String, bool)>>>,
-    /// Cancelled during the next implement turn, before it ends.
+    /// Cancelled during the next implement turn or lost resume, before it ends.
     cancel: Arc<Mutex<Option<(EventStore, TaskId)>>>,
     /// Every resume reports that the conversation is gone.
     lose_resumes: bool,
@@ -50,6 +50,10 @@ impl AgentRuntime for Fake {
         tx.send(Signal::Ready { runtime_session_id: Some("conversation".into()), model: None }).unwrap();
         let resumed = matches!(req.session, SessionMode::Resume(_));
         if resumed && self.lose_resumes {
+            let cancel = self.cancel.lock().unwrap().take();
+            if let Some((store, task)) = cancel {
+                append(&store, task, TaskEvent::TaskCancelled { reason: "stop".into() }).await;
+            }
             let class = wh_core::FailureClass::SessionLost;
             return Outcome::failed(class, "no conversation found", false, std::time::Duration::ZERO);
         }
@@ -410,4 +414,26 @@ async fn lost_twice_blocks(pool: PgPool) {
     assert_eq!(foreman.drive(task).await.unwrap().status, TaskStatus::Done);
     let turns = env.fake.turns();
     assert!(!turns[2].1 && !turns[2].0.contains("Questions already answered"), "{}", turns[2].0);
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn lost_resume_of_a_cancelled_task_is_not_restarted(pool: PgPool) {
+    let mut env = Env::new(pool, 1);
+    env.fake.lose_resumes = true;
+    let mut foreman = env.foreman();
+    let task = env.task(None).await;
+    let state = foreman.drive(task).await.unwrap();
+    let home = state.paused.unwrap().resume.unwrap().home_session.to_string();
+    let worktree = env.dir.path().join("data/worktrees").join(home);
+
+    env.answer(task).await.unwrap();
+    *env.fake.cancel.lock().unwrap() = Some((env.store.clone(), task));
+    let state = foreman.drive(task).await.unwrap();
+    assert_eq!(state.status, TaskStatus::Cancelled);
+    let continuations = env.events(task).await.iter().filter(|e| {
+        matches!(e.decode(), Ok(TaskEvent::StageEntered { continuation: true, .. }))
+    }).count();
+    assert_eq!(continuations, 0);
+    assert_eq!(env.fake.turns().len(), 1, "no second implement session");
+    assert!(!worktree.exists());
 }
