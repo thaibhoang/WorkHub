@@ -126,6 +126,11 @@ async fn ask(store: &EventStore, task: TaskId, stage: &str, questions: Vec<Quest
     session
 }
 
+/// Decoded as stored, so optional fields of `StageEntered` take their defaults.
+fn stage_entered(stage: &str) -> TaskEvent {
+    serde_json::from_value(json!({ "type": "StageEntered", "stage": stage })).unwrap()
+}
+
 fn question(text: &str, options: &[&str]) -> Question {
     Question { text: text.into(), options: options.iter().map(|o| o.to_string()).collect() }
 }
@@ -150,7 +155,7 @@ async fn answer_endpoint_records_the_current_user_once(pool: PgPool) {
     };
 
     let task = TaskId::new();
-    task_ev(&store, task, TaskEvent::StageEntered { stage: "impl".into(), feedback: None }).await;
+    task_ev(&store, task, stage_entered("impl")).await;
     let session = ask(&store, task, "impl", vec![question("Which?", &["A", "B"])]).await;
     let len = async || store.read_stream(&task.stream_id()).await.unwrap().len();
     let before = len().await;
@@ -169,7 +174,7 @@ async fn answer_endpoint_records_the_current_user_once(pool: PgPool) {
     let events = store.read_stream(&task.stream_id()).await.unwrap();
     assert_eq!(events.len(), before + 1);
     let last = events.last().unwrap();
-    assert_eq!(last.meta.actor, Actor::Human { user: "thai".into() });
+    assert_eq!(serde_json::to_value(&last.meta.actor).unwrap(), json!({ "kind": "human", "user": "thai" }));
     assert!(matches!(last.decode::<TaskEvent>().unwrap(), TaskEvent::UserAnswered { user, .. } if user == "thai"));
     let state = commands::load_task(&store, task).await.unwrap();
     assert_eq!(commands::status_name(&state.status), "running", "no longer awaiting_input");
@@ -182,7 +187,6 @@ async fn answer_endpoint_records_the_current_user_once(pool: PgPool) {
 async fn conversation_is_grouped_by_stage(pool: PgPool) {
     let (app, store) = app(&pool, None);
     let task = TaskId::new();
-    let enter = |stage: &str| TaskEvent::StageEntered { stage: stage.into(), feedback: None };
     let answered = |stage: &str, option: Option<&str>, text: Option<&str>, user: &str| TaskEvent::UserAnswered {
         stage: stage.into(),
         answers: vec![Answer { option: option.map(Into::into), text: text.map(Into::into) }],
@@ -190,7 +194,7 @@ async fn conversation_is_grouped_by_stage(pool: PgPool) {
     };
     let show = async || call(&app, "GET", &format!("/api/tasks/{task}"), None).await.1;
 
-    task_ev(&store, task, enter("spec")).await;
+    task_ev(&store, task, stage_entered("spec")).await;
     let d = show().await;
     assert_eq!(d["state"]["pending_questions"], Value::Null);
     assert_eq!(d["conversation"], json!([]));
@@ -204,11 +208,11 @@ async fn conversation_is_grouped_by_stage(pool: PgPool) {
     task_ev(&store, task, answered("spec", Some("A"), None, "thai")).await;
     assert_eq!(show().await["state"]["pending_questions"], Value::Null, "answered");
 
-    task_ev(&store, task, enter("impl")).await;
+    task_ev(&store, task, stage_entered("impl")).await;
     let second = ask(&store, task, "impl", vec![question("Name?", &[])]).await;
     task_ev(&store, task, answered("impl", None, Some("decide"), wh_core::AUTO_ANSWER_USER)).await;
     // A rerun of the first stage joins its group; this question is never answered.
-    task_ev(&store, task, enter("spec")).await;
+    task_ev(&store, task, stage_entered("spec")).await;
     let third = ask(&store, task, "spec", vec![question("Sure?", &[])]).await;
     task_ev(&store, task, TaskEvent::TaskCancelled { reason: "no".into() }).await;
 
