@@ -69,6 +69,7 @@ pub fn api(state: AppState) -> Router {
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout));
     let protected = Router::new()
+        .route("/inbox", get(inbox))
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task))
         .route("/tasks/{id}/gate", post(decide_gate))
@@ -230,6 +231,22 @@ struct TaskListQuery {
 async fn list_tasks(State(s): State<AppState>, Query(q): Query<TaskListQuery>) -> ApiResult<Vec<queries::TaskSummary>> {
     let status = q.status.as_deref().filter(|s| !s.is_empty() && *s != "all");
     Ok(Json(queries::tasks(s.pool(), status, q.limit.unwrap_or(200).clamp(1, 1000)).await?))
+}
+
+async fn inbox(State(s): State<AppState>) -> ApiResult<InboxDto> {
+    let mut waiting = queries::tasks(s.pool(), Some("awaiting_input"), 200).await?;
+    waiting.sort_by_key(|t| t.waiting_since);
+    let mut questions = Vec::new();
+    for task in waiting {
+        // The question text is only on the stream, which may be ahead of the read model.
+        let state = commands::load_task(&s.store, TaskId(task.task_id)).await?;
+        if let Some(pending) = PendingQuestionsDto::of(&state) {
+            questions.push(InboxQuestionDto { task, pending });
+        }
+    }
+    let mut gates = queries::tasks(s.pool(), Some("awaiting_gate"), 200).await?;
+    gates.sort_by_key(|t| t.updated_at);
+    Ok(Json(InboxDto { questions, gates }))
 }
 
 #[derive(Serialize)]

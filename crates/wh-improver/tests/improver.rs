@@ -3,7 +3,7 @@ use std::{path::Path, process::Command, sync::Mutex};
 use sqlx::PgPool;
 use tokio::sync::mpsc::UnboundedSender;
 use wh_core::{
-    Actor, EventMeta, FailureClass, NewEvent, ProposalId, SessionId, TaskId,
+    AUTO_ANSWER_USER, Actor, Answer, EventMeta, FailureClass, NewEvent, ProposalId, Question, SessionId, TaskId,
     proposal::ProposalEvent,
     session::{SessionEvent, TokenUsage},
     task::{StageOutcome, TaskEvent, TaskSource},
@@ -179,6 +179,72 @@ async fn session(store: &EventStore, f: &Factory, stage: &str, failed: bool, rej
     };
     append(store, &task.stream_id(), task.0, v, exited).await;
     s
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn qa_turns_reach_the_observation(pool: PgPool) {
+    let (dir, f) = setup();
+    let store = EventStore::new(pool.clone());
+    let rt = FakeImprover::leak(Act::Reply(String::new()));
+    let svc = service(&store, &f, &dir.path().join("data"), rt);
+    let section = "## Questions agents asked and the answers";
+    assert!(!wh_improver::render(&svc.observe().await.unwrap()).contains(section));
+
+    let task = async |title: &str, factory: &str, benchmark: bool| {
+        let id = TaskId::new();
+        let mut created = serde_json::json!(
+            { "type": "TaskCreated", "task_id": id, "title": title, "source": "cli", "factory": factory });
+        if benchmark {
+            created["benchmark"] = serde_json::json!({ "run": SessionId::new(), "suite": "smoke", "case": "one" });
+        }
+        let created: TaskEvent = serde_json::from_value(created).unwrap();
+        append(&store, &id.stream_id(), id.0, None, created).await;
+        id
+    };
+    let ask = async |id: TaskId, text: &str| {
+        let questions = vec![Question { text: text.into(), options: vec!["yes".into()] }];
+        let asked = TaskEvent::AgentAsked { stage: "implement".into(), session: SessionId::new(), questions, resume: None };
+        append(&store, &id.stream_id(), id.0, None, asked).await;
+    };
+    let answer = async |id: TaskId, user: &str, text: &str| {
+        let answers = vec![Answer { option: Some("yes".into()), text: Some(text.into()) }];
+        let answered = TaskEvent::UserAnswered { stage: "implement".into(), answers, user: user.into() };
+        append(&store, &id.stream_id(), id.0, None, answered).await;
+    };
+
+    let live = task("live", &f.name, false).await;
+    ask(live, "first question").await;
+    answer(live, "alice", "first answer").await;
+    ask(live, "second question").await;
+    answer(live, "autopilot", "second answer").await;
+    let auto = task("auto", &f.name, false).await;
+    ask(auto, "third question").await;
+    answer(auto, AUTO_ANSWER_USER, "third answer").await;
+    let waiting = task("waiting", &f.name, false).await;
+    ask(waiting, "unanswered question").await;
+    for (title, factory, benchmark) in [("bench", f.name.as_str(), true), ("other", "other", false)] {
+        let id = task(title, factory, benchmark).await;
+        ask(id, &format!("{title} question")).await;
+        answer(id, "alice", "x").await;
+    }
+    wh_metrics::catch_up_all(&store).await.unwrap();
+
+    let obs = svc.observe().await.unwrap();
+    let turns: Vec<_> =
+        obs.qa.iter().map(|t| (t.answered_by.as_str(), t.questions[0].text.as_str(), t.answers[0].text.as_deref())).collect();
+    assert_eq!(
+        turns,
+        [
+            ("alice", "first question", Some("first answer")),
+            (AUTO_ANSWER_USER, "third question", Some("third answer")),
+            ("autopilot", "second question", Some("second answer")),
+        ]
+    );
+    let report = wh_improver::render(&obs);
+    for needle in [section, "human answered", "autopilot answered", "auto-answered (no human)", "A: yes — first answer"] {
+        assert!(report.contains(needle), "report lacks {needle:?}:\n{report}");
+    }
+    assert!(!report.contains("unanswered question"));
 }
 
 fn proposal_reply(title: &str, evidence: &[SessionId]) -> String {

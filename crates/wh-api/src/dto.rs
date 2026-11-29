@@ -81,6 +81,30 @@ pub struct PendingQuestionsDto {
     pub questions: Vec<Question>,
 }
 
+impl PendingQuestionsDto {
+    /// The questions `s` waits on, only while it is `AwaitingInput`.
+    pub fn of(s: &TaskState) -> Option<Self> {
+        s.pending_questions
+            .as_ref()
+            .filter(|_| matches!(s.status, TaskStatus::AwaitingInput { .. }))
+            .map(|p| Self { stage: p.stage.clone(), session: p.session, questions: p.questions.clone() })
+    }
+}
+
+/// `GET /inbox`: live tasks waiting for a human, oldest-waiting first.
+#[derive(Debug, Serialize)]
+pub struct InboxDto {
+    pub questions: Vec<InboxQuestionDto>,
+    pub gates: Vec<TaskSummary>,
+}
+
+/// A task waiting for answers (`task.waiting_since` = when they were asked).
+#[derive(Debug, Serialize)]
+pub struct InboxQuestionDto {
+    pub task: TaskSummary,
+    pub pending: PendingQuestionsDto,
+}
+
 /// Every question turn of one stage, across its reruns, oldest first.
 #[derive(Debug, Clone, Serialize)]
 pub struct StageConversationDto {
@@ -199,11 +223,7 @@ impl From<&TaskState> for TaskStateDto {
             pr_rework_loops: s.pr_rework_loops,
             parent: s.parent,
             autopilot: s.autopilot,
-            pending_questions: s
-                .pending_questions
-                .as_ref()
-                .filter(|_| matches!(s.status, TaskStatus::AwaitingInput { .. }))
-                .map(|p| PendingQuestionsDto { stage: p.stage.clone(), session: p.session, questions: p.questions.clone() }),
+            pending_questions: PendingQuestionsDto::of(s),
             external_ref: s
                 .external_ref
                 .as_ref()

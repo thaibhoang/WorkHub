@@ -5,6 +5,7 @@
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
+use wh_core::{AUTO_ANSWER_USER, Question, task::AUTOPILOT_REVIEWER};
 use wh_metrics::proposals::{self, VersionStats};
 
 use crate::prompt::{PrMetric, ScorerMetric, StageMetric};
@@ -12,6 +13,7 @@ use crate::prompt::{PrMetric, ScorerMetric, StageMetric};
 const MAX_TEXT: usize = 600;
 const MAX_TRANSCRIPT: usize = 2_500;
 const MAX_EXAMPLES: i64 = 4;
+const MAX_QA: i64 = 12;
 
 #[derive(Debug, Clone, Default)]
 pub struct Observation {
@@ -24,6 +26,8 @@ pub struct Observation {
     pub scorers: Vec<ScorerRow>,
     pub score_findings: Vec<ScoreFinding>,
     pub feedback: Vec<Feedback>,
+    /// Answered question turns, human answers first.
+    pub qa: Vec<QaTurn>,
     pub past_proposals: Vec<PastProposal>,
     pub examples: Vec<Example>,
 }
@@ -105,6 +109,21 @@ pub struct Feedback {
     pub text: Option<String>,
     pub task_title: Option<String>,
     pub session: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// One `AgentAsked` and the `UserAnswered` that followed it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct QaTurn {
+    pub stage: Option<String>,
+    pub session: Option<String>,
+    pub task_title: Option<String>,
+    #[sqlx(json)]
+    pub questions: Vec<Question>,
+    /// `answers[i]` answers `questions[i]`.
+    #[sqlx(json)]
+    pub answers: Vec<wh_core::Answer>,
+    pub answered_by: String,
     pub at: DateTime<Utc>,
 }
 
@@ -220,6 +239,25 @@ pub async fn gather(pool: &PgPool, factory: &str, version: &str, window_days: u3
     .fetch_all(pool)
     .await?;
 
+    // Question turns (their own list, so they do not crowd out the feedback above).
+    let qa: Vec<QaTurn> = sqlx::query_as(
+        "SELECT q.payload->>'stage' AS stage, q.payload->>'session' AS session, t.title AS task_title, \
+           q.payload->'questions' AS questions, e.payload->'answers' AS answers, \
+           e.payload->>'user' AS answered_by, e.recorded_at AS at \
+         FROM events e JOIN tasks_view t ON e.stream_id = 'task-' || t.task_id::text \
+         CROSS JOIN LATERAL (SELECT a.payload FROM events a WHERE a.stream_id = e.stream_id \
+           AND a.event_type = 'AgentAsked' AND a.global_seq < e.global_seq ORDER BY a.global_seq DESC LIMIT 1) q \
+         WHERE t.factory = $1 AND t.benchmark_run IS NULL AND e.recorded_at >= $2 AND e.event_type = 'UserAnswered' \
+         ORDER BY e.payload->>'user' IN ($3, $4), e.global_seq DESC LIMIT $5",
+    )
+    .bind(factory)
+    .bind(since)
+    .bind(AUTOPILOT_REVIEWER)
+    .bind(AUTO_ANSWER_USER)
+    .bind(MAX_QA)
+    .fetch_all(pool)
+    .await?;
+
     let past_proposals: Vec<PastProposal> = sqlx::query_as(
         "SELECT status, title, message, decision_comment, files, requested_at FROM proposals_view \
          WHERE factory = $1 AND status NOT IN ('requested', 'running') ORDER BY requested_at DESC LIMIT 10",
@@ -266,6 +304,7 @@ pub async fn gather(pool: &PgPool, factory: &str, version: &str, window_days: u3
         scorers,
         score_findings,
         feedback,
+        qa,
         past_proposals,
         examples,
     })
@@ -438,6 +477,34 @@ pub fn render(o: &Observation) -> String {
         }
     }
 
+    if !o.qa.is_empty() {
+        p.push_str("\n## Questions agents asked and the answers\n\n");
+        p.push_str("Each human answer stopped the pipeline until someone replied; a better prompt may make the question unnecessary.\n\n");
+        for t in &o.qa {
+            let label = match t.answered_by.as_str() {
+                AUTOPILOT_REVIEWER => "autopilot answered",
+                AUTO_ANSWER_USER => "auto-answered (no human)",
+                _ => "human answered",
+            };
+            p.push_str(&format!(
+                "- {label} at `{}` on \"{}\"{}:\n",
+                t.stage.as_deref().unwrap_or("?"),
+                t.task_title.as_deref().unwrap_or("?"),
+                t.session.as_deref().map(|s| format!(" (session {s})")).unwrap_or_default(),
+            ));
+            for (i, q) in t.questions.iter().enumerate() {
+                let a = t.answers.get(i);
+                let reply: Vec<&str> =
+                    a.iter().flat_map(|a| [a.option.as_deref(), a.text.as_deref()]).flatten().collect();
+                p.push_str(&format!(
+                    "  - Q: {}\n    A: {}\n",
+                    one_line(&q.text, MAX_TEXT),
+                    one_line(&reply.join(" — "), MAX_TEXT)
+                ));
+            }
+        }
+    }
+
     p.push_str("\n## Previous proposals (newest first)\n\n");
     if o.past_proposals.is_empty() {
         p.push_str("None yet.\n");
@@ -565,6 +632,25 @@ mod tests {
         assert!(r.contains("human gate rejected at `spec` on \"Add X\": too vague"));
         assert!(r.contains("Previous proposals"));
         assert!(r.contains("→ Bash ls"));
+    }
+
+    #[test]
+    fn qa_section_labels_answers_and_is_omitted_when_empty() {
+        let section = "## Questions agents asked and the answers";
+        assert!(!render(&Observation::default()).contains(section));
+        let turn = QaTurn {
+            stage: Some("impl".into()),
+            session: Some("s1".into()),
+            task_title: Some("Add X".into()),
+            questions: vec![Question { text: "Which\n db?".into(), options: vec!["pg".into()] }],
+            answers: vec![wh_core::Answer { option: Some("pg".into()), text: Some("as before".into()) }],
+            answered_by: "alice".into(),
+            at: Utc::now(),
+        };
+        let r = render(&Observation { qa: vec![turn], ..Default::default() });
+        assert!(r.contains(section));
+        assert!(r.contains("- human answered at `impl` on \"Add X\" (session s1):\n  - Q: Which db?\n    A: pg — as before\n"), "{r}");
+        assert!(!r.contains("alice"));
     }
 
     #[test]
