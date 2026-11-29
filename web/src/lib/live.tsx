@@ -36,7 +36,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
         qc.invalidateQueries({ queryKey: ['thread', id] })
       }
       if (p.global) {
-        for (const key of ['tasks', 'sessions', 'stats', 'dashboard', 'scorers', 'scores', 'proposals', 'improvement', 'benchmarks', 'threads'])
+        for (const key of ['tasks', 'inbox', 'sessions', 'stats', 'dashboard', 'scorers', 'scores', 'proposals', 'improvement', 'benchmarks', 'threads'])
           qc.invalidateQueries({ queryKey: [key] })
       }
       p.tasks.clear()

@@ -636,6 +636,9 @@ export const api = {
     request<{ task_id: string; factory: string | null }>('POST', '/tasks', b),
   decideGate: (id: string, approved: boolean, comment?: string) =>
     request<{ message: string }>('POST', `/tasks/${id}/gate`, { approved, comment }),
+  /** `session`: whose questions are answered (409 if no longer pending). */
+  answer: (id: string, answers: Answer[], session: string) =>
+    request<{ message: string }>('POST', `/tasks/${id}/answer`, { answers, session }),
   resume: (id: string, stage?: string, comment?: string) =>
     request<{ message: string }>('POST', `/tasks/${id}/resume`, { stage, comment }),
   cancel: (id: string, reason: string) => request<{ message: string }>('POST', `/tasks/${id}/cancel`, { reason }),
