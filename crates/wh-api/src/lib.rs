@@ -3,6 +3,7 @@
 //! command); reads come from projections, except task/session event timelines
 //! which are read straight from their streams.
 
+mod assistant;
 pub mod auth;
 mod bench;
 pub mod commands;
@@ -50,6 +51,8 @@ pub struct AppState {
     pub auth: auth::AuthConfig,
     /// Update + restart from the UI (local `wh serve` only).
     pub self_update: system::SelfUpdate,
+    /// An assistant service runs in this process and answers chat messages.
+    pub assistant: bool,
 }
 
 impl AppState {
@@ -69,6 +72,7 @@ pub fn api(state: AppState) -> Router {
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/{id}", get(get_task))
         .route("/tasks/{id}/gate", post(decide_gate))
+        .route("/tasks/{id}/answer", post(answer_task))
         .route("/tasks/{id}/resume", post(resume_task))
         .route("/tasks/{id}/cancel", post(cancel_task))
         .route("/tasks/{id}/start", post(start_task))
@@ -94,6 +98,11 @@ pub fn api(state: AppState) -> Router {
         .route("/system", get(get_system))
         .route("/system/update/check", post(check_update))
         .route("/system/update", post(start_update))
+        .route("/assistant/threads", get(assistant::list).post(assistant::create))
+        .route("/assistant/threads/{id}", get(assistant::get))
+        .route("/assistant/threads/{id}/messages", post(assistant::post_message))
+        .route("/assistant/threads/{id}/stop", post(assistant::stop))
+        .route("/assistant/threads/{id}/archive", post(assistant::archive))
         .route("/events", get(list_events))
         .route("/events/stream", get(stream_events))
         .route_layer(from_fn_with_state(state.clone(), auth::require_user));
@@ -310,6 +319,17 @@ async fn decide_gate(
     let task = parse_id(&id, "task")?;
     let gate = commands::decide_gate(&s.store, user.actor(), task, b.approved, b.comment).await?;
     Ok(ok(format!("gate '{gate}' {}", if b.approved { "approved" } else { "rejected" })))
+}
+
+async fn answer_task(
+    State(s): State<AppState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    Json(b): Json<AnswerBody>,
+) -> ApiResult<Ok_> {
+    let n = b.answers.len();
+    commands::answer(&s.store, user.actor(), parse_id(&id, "task")?, b.session, b.answers).await?;
+    Ok(ok(format!("{n} answer(s) sent")))
 }
 
 async fn resume_task(
@@ -657,6 +677,8 @@ struct SystemDto {
     job: Option<system::Job>,
     /// Stage runs in flight (what a restart waits for).
     busy: usize,
+    /// The assistant answers chat messages on this server.
+    assistant: bool,
 }
 
 #[derive(Serialize)]
@@ -683,6 +705,7 @@ async fn get_system(State(s): State<AppState>) -> ApiResult<SystemDto> {
             },
             job: u.job(),
             busy: u.busy(),
+            assistant: s.assistant,
         },
         system::SelfUpdate::Disabled(why) => SystemDto {
             boot_id,
@@ -691,6 +714,7 @@ async fn get_system(State(s): State<AppState>) -> ApiResult<SystemDto> {
             self_update: SelfUpdateDto { enabled: false, reason: Some(why.clone()), branch: None, repo: None },
             job: None,
             busy: 0,
+            assistant: s.assistant,
         },
     }))
 }

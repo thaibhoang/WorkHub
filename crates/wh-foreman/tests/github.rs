@@ -275,7 +275,7 @@ async fn ship_gate_then_failed_ship_blocks_and_resume_retries(pool: PgPool) {
     let append = |ev: TaskEvent, v: ExpectedVersion| {
         let store = store.clone();
         async move {
-            let meta = EventMeta::new(task.0, Actor::Human { user: "tester".into() });
+            let meta = EventMeta::new(task.0, Actor::human("tester"));
             store.append(&task.stream_id(), v, vec![NewEvent::from_domain(&ev, meta).unwrap()]).await.unwrap();
         }
     };
@@ -323,7 +323,7 @@ async fn conflicting_pr_is_gated_merged_resolved_and_pushed_to_the_same_pr(pool:
         draft: false,
         autopilot: false,
     };
-    let meta = || EventMeta::new(task.0, Actor::Human { user: "tester".into() });
+    let meta = || EventMeta::new(task.0, Actor::human("tester"));
     store.append(&task.stream_id(), ExpectedVersion::NoStream, vec![NewEvent::from_domain(&created, meta()).unwrap()]).await.unwrap();
     let mut fm = foreman(&store, &env);
     let state = fm.drive(task).await.unwrap();
@@ -441,7 +441,7 @@ async fn restarted_conflict_stage_merges_the_base_again(pool: PgPool) {
     std::fs::remove_dir_all(env.data.join("worktrees").join(home)).unwrap();
 
     let answer = Answer { option: Some("A".into()), text: None };
-    let actor = Actor::Human { user: "tester".into() };
+    let actor = Actor::human("tester");
     wh_api::commands::answer(&store, actor, task, None, vec![answer]).await.unwrap();
     let state = fm.drive(task).await.unwrap();
     assert_eq!(state.status, TaskStatus::Shipped);
@@ -470,7 +470,7 @@ async fn shipped_task(store: &EventStore, env: &Env) -> (TaskId, String) {
         draft: false,
         autopilot: false,
     };
-    let meta = EventMeta::new(task.0, Actor::Human { user: "tester".into() });
+    let meta = EventMeta::new(task.0, Actor::human("tester"));
     store.append(&task.stream_id(), ExpectedVersion::NoStream, vec![NewEvent::from_domain(&created, meta).unwrap()]).await.unwrap();
     let state = foreman(store, env).drive(task).await.unwrap();
     assert_eq!(state.status, TaskStatus::Shipped);
@@ -505,7 +505,7 @@ async fn conflict_while_the_task_is_not_shipped_is_not_recorded(pool: PgPool) {
 
     let version = store.read_stream(&task.stream_id()).await.unwrap().last().unwrap().stream_version;
     let entered = TaskEvent::StageEntered { stage: "implement".into(), feedback: None, continuation: false };
-    let meta = EventMeta::new(task.0, Actor::Human { user: "tester".into() });
+    let meta = EventMeta::new(task.0, Actor::human("tester"));
     store
         .append(&task.stream_id(), ExpectedVersion::Exact(version), vec![NewEvent::from_domain(&entered, meta).unwrap()])
         .await
@@ -532,7 +532,7 @@ async fn closed_pr_blocks_the_task(pool: PgPool) {
         draft: false,
         autopilot: false,
     };
-    let meta = EventMeta::new(task.0, Actor::Human { user: "tester".into() });
+    let meta = EventMeta::new(task.0, Actor::human("tester"));
     store.append(&task.stream_id(), ExpectedVersion::NoStream, vec![NewEvent::from_domain(&created, meta).unwrap()]).await.unwrap();
     let mut fm = foreman(&store, &env);
     assert_eq!(fm.drive(task).await.unwrap().status, TaskStatus::Shipped);

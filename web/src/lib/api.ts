@@ -112,7 +112,8 @@ export interface EventMeta {
   occurred_at: string
   correlation_id: string
   causation_id: string | null
-  actor: { kind: 'human'; user: string } | { kind: 'agent'; session: string } | { kind: 'system'; component: string }
+  /** `via`: the channel a human acted through (`mcp`, `assistant:<thread>`), absent for the UI/CLI. */
+  actor: { kind: 'human'; user: string; via?: string } | { kind: 'agent'; session: string } | { kind: 'system'; component: string }
   factory_version: string | null
 }
 
@@ -184,6 +185,8 @@ export interface TaskState {
   parent: string | null
   /** Gates and questions are decided by the autopilot agent. */
   autopilot: boolean
+  /** Questions an agent asked that wait for an answer. */
+  pending_questions: { stage: string; session: string; questions: { text: string; options: string[] }[] } | null
 }
 
 export interface TaskDetail {
@@ -547,6 +550,8 @@ export interface SystemInfo {
   self_update: { enabled: boolean; reason: string | null; branch: string | null; repo: string | null }
   job: UpdateJob | null
   busy: number
+  /** The chat assistant answers messages on this server. */
+  assistant: boolean
 }
 export interface UpdateCheck {
   branch: string
@@ -601,6 +606,40 @@ export const api = {
     request<{ message: string }>('POST', `/proposals/${id}/withdraw`, { comment }),
   improvement: () => request<ImprovementResponse>('GET', '/improvement'),
   events: (after = 0, limit = 100) => request<WhEvent[]>('GET', `/events?after=${after}&limit=${limit}`),
+}
+
+// ---------- assistant (crates/wh-api/src/assistant.rs, wh_metrics::assistant) ----------
+
+export interface ThreadRow {
+  thread_id: string
+  user_name: string
+  title: string
+  status: 'idle' | 'running'
+  archived: boolean
+  turns: number
+  cost_usd: number
+  last_message: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ThreadDetail {
+  thread_id: string
+  state: { title: string; running: boolean; stop_requested: boolean; turns: number; cost_usd: number; archived: boolean }
+  /** The conversation (`AssistantEvent`s on `assistant-<id>`), oldest first. */
+  events: WhEvent[]
+  /** Whether this server answers messages. */
+  assistant: boolean
+}
+
+export const assistantApi = {
+  threads: (archived = false) => request<ThreadRow[]>('GET', `/assistant/threads${archived ? '?archived=true' : ''}`),
+  thread: (id: string) => request<ThreadDetail>('GET', `/assistant/threads/${id}`),
+  create: (message: string, title?: string) =>
+    request<{ thread_id: string }>('POST', '/assistant/threads', { message, title }),
+  send: (id: string, text: string) => request<{ message: string }>('POST', `/assistant/threads/${id}/messages`, { text }),
+  stop: (id: string) => request<{ message: string }>('POST', `/assistant/threads/${id}/stop`),
+  archive: (id: string) => request<{ message: string }>('POST', `/assistant/threads/${id}/archive`),
 }
 
 // ---------- benchmarks (crates/wh-api/src/bench.rs, wh_metrics::benchmarks) ----------

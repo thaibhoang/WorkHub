@@ -113,7 +113,7 @@ fn service(store: &EventStore, f: &Factory, data: &Path, rt: &'static FakeImprov
 }
 
 fn human() -> Actor {
-    Actor::Human { user: "tester".into() }
+    Actor::human("tester")
 }
 
 async fn append<E: wh_core::DomainEvent>(store: &EventStore, stream: &str, corr: uuid::Uuid, version: Option<&str>, ev: E) {

@@ -54,6 +54,9 @@ pub struct AuthConfig {
     /// Behind a reverse proxy on this host: take the client address from
     /// `X-Real-IP` (for login throttling) instead of the socket.
     pub trust_proxy: bool,
+    /// Without `enabled`: act as this user instead of `$USER` (an in-process client
+    /// such as `wh mcp` acting for someone).
+    pub acting_as: Option<CurrentUser>,
     failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
 }
 
@@ -64,8 +67,14 @@ impl AuthConfig {
             enabled,
             public_url,
             trust_proxy,
+            acting_as: None,
             failures: Default::default(),
         }
+    }
+
+    /// No login; every request acts as `name` through `via`.
+    pub fn acting_as(name: impl Into<String>, via: Option<String>) -> Self {
+        Self { acting_as: Some(CurrentUser { name: name.into(), via }), ..Self::default() }
     }
 
     fn secure_cookie(&self) -> bool {
@@ -75,21 +84,23 @@ impl AuthConfig {
     }
 }
 
-/// The user a request acts as (inserted by [`require_user`]).
+/// The user a request acts as (inserted by [`require_user`]). `via` is set when
+/// the requests come from a channel acting for that user (`wh mcp`, the assistant).
 #[derive(Clone, Debug)]
-pub struct CurrentUser(pub String);
+pub struct CurrentUser {
+    pub name: String,
+    pub via: Option<String>,
+}
 
 impl CurrentUser {
     pub fn actor(&self) -> Actor {
-        Actor::Human {
-            user: self.0.clone(),
-        }
+        Actor::Human { user: self.name.clone(), via: self.via.clone() }
     }
 }
 
 fn local_username() -> String {
     match local_user() {
-        Actor::Human { user } => user,
+        Actor::Human { user, .. } => user,
         _ => "unknown".into(),
     }
 }
@@ -283,10 +294,13 @@ pub async fn require_user(State(s): State<AppState>, mut req: Request, next: Nex
             Ok(None) => return unauthorized(),
             Err(e) => return ApiError::from(anyhow::Error::from(e)).into_response(),
         }
+    } else if let Some(u) = &s.auth.acting_as {
+        req.extensions_mut().insert(u.clone());
+        return next.run(req).await;
     } else {
         local_username()
     };
-    req.extensions_mut().insert(CurrentUser(user));
+    req.extensions_mut().insert(CurrentUser { name: user, via: None });
     next.run(req).await
 }
 

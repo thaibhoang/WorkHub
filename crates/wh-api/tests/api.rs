@@ -29,7 +29,7 @@ fn factory() -> Factory {
 
 fn app(pool: &PgPool, factory: Option<Factory>) -> (Router, EventStore) {
     let store = EventStore::new(pool.clone());
-    let state = AppState { store: store.clone(), factory: factory.map(Arc::new), live: Live::detached(0), bench_dir: PathBuf::from("benchmarks"), auth: Default::default(), self_update: Default::default() };
+    let state = AppState { store: store.clone(), factory: factory.map(Arc::new), live: Live::detached(0), bench_dir: PathBuf::from("benchmarks"), auth: Default::default(), self_update: Default::default(), assistant: false };
     (wh_api::app(state, None), store)
 }
 
@@ -57,7 +57,7 @@ async fn task_ev(store: &EventStore, task: TaskId, e: TaskEvent) {
 #[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
 async fn answer_is_validated_and_recorded_once(pool: PgPool) {
     let (_, store) = app(&pool, None);
-    let user = || Actor::Human { user: "thai".into() };
+    let user = || Actor::human("thai");
     let new = NewTask { title: "t".into(), body: None, source: TaskSource::Cli, factory: None, parent: None, start: true, autopilot: false };
     let task = commands::create_task(&store, user(), new).await.unwrap();
     let one = |option: Option<&str>, text: Option<&str>| {
@@ -101,7 +101,7 @@ async fn answer_is_validated_and_recorded_once(pool: PgPool) {
 #[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
 async fn answer_to_several_questions_takes_one_value_each(pool: PgPool) {
     let (_, store) = app(&pool, None);
-    let user = || Actor::Human { user: "thai".into() };
+    let user = || Actor::human("thai");
     let task = TaskId::new();
     task_ev(&store, task, TaskEvent::StageEntered { stage: "impl".into(), feedback: None, continuation: false }).await;
     let q = |text: &str| Question { text: text.into(), options: vec!["A".into()] };
@@ -648,7 +648,7 @@ async fn benchmark_suites_queue_and_runs(pool: PgPool) {
     .unwrap();
     std::fs::write(dir.path().join("broken.yaml"), "name: broken\n").unwrap();
     let store = EventStore::new(pool.clone());
-    let state = AppState { store: store.clone(), factory: None, live: Live::detached(0), bench_dir: dir.path().to_owned(), auth: Default::default(), self_update: Default::default() };
+    let state = AppState { store: store.clone(), factory: None, live: Live::detached(0), bench_dir: dir.path().to_owned(), auth: Default::default(), self_update: Default::default(), assistant: false };
     let app = wh_api::app(state, None);
 
     let (st, suites) = call(&app, "GET", "/api/benchmarks/suites", None).await;
@@ -692,6 +692,7 @@ fn auth_app(pool: &PgPool) -> (Router, EventStore) {
         bench_dir: PathBuf::from("benchmarks"),
         auth: wh_api::auth::AuthConfig::new(true, Some("https://wh.example.com".into()), true),
         self_update: Default::default(),
+        assistant: false,
     };
     (wh_api::app(state, None), store)
 }
@@ -906,7 +907,7 @@ async fn the_ui_is_revalidated_but_hashed_assets_are_cached(pool: PgPool) {
     std::fs::write(dir.join("index.html"), "<html></html>").unwrap();
     std::fs::write(dir.join("assets/index-abc.js"), "1").unwrap();
     let store = EventStore::new(pool.clone());
-    let state = AppState { store, factory: None, live: Live::detached(0), bench_dir: PathBuf::from("benchmarks"), auth: Default::default(), self_update: Default::default() };
+    let state = AppState { store, factory: None, live: Live::detached(0), bench_dir: PathBuf::from("benchmarks"), auth: Default::default(), self_update: Default::default(), assistant: false };
     let app = wh_api::app(state, Some(dir.clone()));
     let cache = |uri: &'static str| {
         let app = app.clone();
@@ -935,4 +936,51 @@ async fn self_update_is_refused_when_disabled(pool: PgPool) {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     let (s, _) = call(&app, "POST", "/api/system/update/check", None).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn assistant_threads_belong_to_their_user(pool: PgPool) {
+    let store = EventStore::new(pool.clone());
+    let state = |user: &str, assistant: bool| AppState {
+        store: store.clone(),
+        factory: None,
+        live: Live::detached(0),
+        bench_dir: PathBuf::from("benchmarks"),
+        auth: wh_api::auth::AuthConfig::acting_as(user, None),
+        self_update: Default::default(),
+        assistant,
+    };
+    let thai = wh_api::app(state("thai", true), None);
+    let eve = wh_api::app(state("eve", true), None);
+    let off = wh_api::app(state("thai", false), None);
+
+    let (st, _) = call(&off, "POST", "/api/assistant/threads", Some(json!({"message": "hi"}))).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "no assistant to answer");
+
+    let (st, created) = call(&thai, "POST", "/api/assistant/threads", Some(json!({"message": "What is blocked?"}))).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let id = created["thread_id"].as_str().unwrap().to_owned();
+
+    let (st, detail) = call(&thai, "GET", &format!("/api/assistant/threads/{id}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["state"]["title"], "What is blocked?");
+    assert_eq!(detail["state"]["running"], true);
+    let types: Vec<&str> = detail["events"].as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["ThreadStarted", "UserMessaged", "TurnStarted"]);
+
+    let (st, _) = call(&thai, "POST", &format!("/api/assistant/threads/{id}/messages"), Some(json!({"text": "and?"}))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "one turn at a time");
+
+    let (st, _) = call(&eve, "GET", &format!("/api/assistant/threads/{id}"), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "someone else's thread");
+    let (_, list) = call(&eve, "GET", "/api/assistant/threads", None).await;
+    assert!(list.as_array().unwrap().is_empty());
+    let (_, list) = call(&thai, "GET", "/api/assistant/threads", None).await;
+    assert_eq!(list[0]["thread_id"], id.as_str());
+    assert_eq!(list[0]["status"], "running");
+
+    let (st, r) = call(&thai, "POST", &format!("/api/assistant/threads/{id}/stop"), None).await;
+    assert_eq!((st, r["message"].as_str()), (StatusCode::OK, Some("stopping")));
+    let (_, sys) = call(&thai, "GET", "/api/system", None).await;
+    assert_eq!(sys["assistant"], true);
 }

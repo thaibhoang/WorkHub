@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { ClipboardCheck, Factory as FactoryIcon, Gauge, Inbox as InboxIcon, LayoutDashboard, ListTodo, Moon, Sparkles, Sun } from 'lucide-react'
+import { Bot, ClipboardCheck, Factory as FactoryIcon, Gauge, Inbox as InboxIcon, LayoutDashboard, ListTodo, Moon, Sparkles, Sun } from 'lucide-react'
 import { lazy, Suspense, useState } from 'react'
 import { NavLink, Route, Routes } from 'react-router'
 import { UserMenu } from '@/components/AuthGate'
@@ -18,6 +18,8 @@ import RunDetail from '@/pages/RunDetail'
 import Runs from '@/pages/Runs'
 import Scorers from '@/pages/Scorers'
 
+// The chat page pulls in the markdown renderer.
+const Assistant = lazy(() => import('@/pages/Assistant'))
 // Charts (recharts) are the bulk of the bundle; load them only on the dashboard.
 const Dashboard = lazy(() => import('@/pages/Dashboard'))
 
@@ -38,6 +40,8 @@ export default function App() {
           <Route path="/benchmarks/compare" element={<BenchmarkCompare />} />
           <Route path="/benchmarks/:id" element={<BenchmarkRun />} />
           <Route path="/factory" element={<FactoryPage />} />
+          <Route path="/assistant" element={<Suspense><Assistant /></Suspense>} />
+          <Route path="/assistant/:id" element={<Suspense><Assistant /></Suspense>} />
           <Route path="*" element={<p className="text-muted-foreground">Not found.</p>} />
         </Routes>
       </main>
@@ -53,6 +57,7 @@ function Sidebar() {
   const items = [
     { to: '/', label: 'Runs', icon: ListTodo, end: true },
     { to: '/inbox', label: 'Inbox', icon: InboxIcon, count: inbox },
+    { to: '/assistant', label: 'Assistant', icon: Bot },
     { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { to: '/scorers', label: 'Scorers', icon: ClipboardCheck },
     { to: '/improvement', label: 'Improvement', icon: Sparkles },

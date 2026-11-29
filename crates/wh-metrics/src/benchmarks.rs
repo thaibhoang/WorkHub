@@ -27,7 +27,7 @@ impl BenchmarksProjection {
 
 fn actor_name(a: &Actor) -> String {
     match a {
-        Actor::Human { user } => user.clone(),
+        Actor::Human { user, .. } => user.clone(),
         Actor::Agent { session } => format!("agent:{session}"),
         Actor::System { component } => component.clone(),
     }

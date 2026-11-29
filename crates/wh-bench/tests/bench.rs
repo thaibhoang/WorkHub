@@ -125,7 +125,7 @@ async fn runs_suite_checks_results_and_stays_out_of_live_metrics(pool: PgPool) {
     let dir = setup();
     let store = EventStore::new(pool.clone());
     let svc = service(&store, &dir.path().join("data"));
-    let human = Actor::Human { user: "tester".into() };
+    let human = Actor::human("tester");
 
     let (id, result) = svc.run_now(human, &request(dir.path(), None, 2)).await.unwrap();
     let RunResult::Completed { cases, passed, cost_usd, aborted } = result else { panic!("{result:?}") };
@@ -189,7 +189,7 @@ async fn variant_at_git_ref_and_queued_request(pool: PgPool) {
     // Queue a run of the old factory (HEAD^) like the API does; the worker claims it once.
     let mut req = request(root, Some("HEAD^"), 1);
     req.cases = vec!["right".into()];
-    let id = wh_bench::commands::request(&store, Actor::Human { user: "t".into() }, &req).await.unwrap();
+    let id = wh_bench::commands::request(&store, Actor::human("t"), &req).await.unwrap();
     let r = svc.run(id).await.unwrap();
     assert!(matches!(r, RunResult::Completed { cases: 1, passed: 1, .. }), "{r:?}");
     assert_eq!(svc.run(id).await.unwrap(), RunResult::NotPending);
@@ -205,7 +205,7 @@ async fn variant_at_git_ref_and_queued_request(pool: PgPool) {
     assert!(!root.join("data/bench").join(id.to_string()).join("factory").exists());
 
     // An unknown ref fails the run (recorded, not an Err).
-    let id = wh_bench::commands::request(&store, Actor::Human { user: "t".into() }, &request(root, Some("nope"), 1)).await.unwrap();
+    let id = wh_bench::commands::request(&store, Actor::human("t"), &request(root, Some("nope"), 1)).await.unwrap();
     assert!(matches!(svc.run(id).await.unwrap(), RunResult::Failed { message } if message.contains("unknown git ref")));
 }
 
@@ -215,10 +215,10 @@ async fn recovery_fails_orphaned_runs_and_lists_pending(pool: PgPool) {
     let store = EventStore::new(pool.clone());
     let svc = service(&store, &dir.path().join("data"));
     let req = request(dir.path(), None, 1);
-    let pending = wh_bench::commands::request(&store, Actor::Human { user: "t".into() }, &req).await.unwrap();
+    let pending = wh_bench::commands::request(&store, Actor::human("t"), &req).await.unwrap();
 
     // A run claimed by a process that no longer exists.
-    let orphan = wh_bench::commands::request(&store, Actor::Human { user: "t".into() }, &req).await.unwrap();
+    let orphan = wh_bench::commands::request(&store, Actor::human("t"), &req).await.unwrap();
     let started = BenchmarkEvent::BenchmarkStarted {
         factory: "test".into(),
         factory_version: "x".into(),
@@ -252,7 +252,7 @@ async fn checks_never_inherit_the_live_database_url(pool: PgPool) {
     let svc = service(&store, &dir.path().join("data"));
 
     let req = env_suite(dir.path(), r#"test -z "$DATABASE_URL""#);
-    let (_, r) = svc.run_now(Actor::Human { user: "t".into() }, &req).await.unwrap();
+    let (_, r) = svc.run_now(Actor::human("t"), &req).await.unwrap();
     assert!(matches!(r, RunResult::Completed { cases: 1, passed: 1, .. }), "{r:?}");
 }
 
@@ -269,7 +269,7 @@ async fn checks_get_the_case_task_database(pool: PgPool) {
     let svc = service(&store, &root.join("data")).with_task_db_admin(admin);
 
     let req = env_suite(root, r#"case "$DATABASE_URL" in */wh_task_*) ;; *) exit 1 ;; esac"#);
-    let (id, r) = svc.run_now(Actor::Human { user: "t".into() }, &req).await.unwrap();
+    let (id, r) = svc.run_now(Actor::human("t"), &req).await.unwrap();
 
     // Drop before asserting, so a failure leaves nothing on the server.
     for ev in bench_events(&store, id).await {

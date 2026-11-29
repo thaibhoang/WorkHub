@@ -1,6 +1,7 @@
 //! Read models (projections) built from the event log. Every projection can be
 //! dropped and rebuilt from events at any time.
 
+pub mod assistant;
 pub mod benchmarks;
 pub mod proposals;
 pub mod queries;
@@ -31,7 +32,8 @@ pub async fn catch_up_all(store: &EventStore) -> anyhow::Result<Vec<(&'static st
         (sessions::SessionFactsProjection::NAME, sub.catch_up(&mut sessions::SessionFactsProjection::new(pool.clone())).await?),
         (scores::ScoreResultsProjection::NAME, sub.catch_up(&mut scores::ScoreResultsProjection::new(pool.clone())).await?),
         (proposals::ProposalsProjection::NAME, sub.catch_up(&mut proposals::ProposalsProjection::new(pool.clone())).await?),
-        (benchmarks::BenchmarksProjection::NAME, sub.catch_up(&mut benchmarks::BenchmarksProjection::new(pool)).await?),
+        (benchmarks::BenchmarksProjection::NAME, sub.catch_up(&mut benchmarks::BenchmarksProjection::new(pool.clone())).await?),
+        (assistant::AssistantThreadsProjection::NAME, sub.catch_up(&mut assistant::AssistantThreadsProjection::new(pool)).await?),
     ])
 }
 
@@ -43,6 +45,7 @@ pub async fn rebuild_all(store: &EventStore) -> anyhow::Result<Vec<(&'static str
         (sessions::SessionFactsProjection::NAME, rebuild(store, &mut sessions::SessionFactsProjection::new(pool.clone())).await?),
         (scores::ScoreResultsProjection::NAME, rebuild(store, &mut scores::ScoreResultsProjection::new(pool.clone())).await?),
         (proposals::ProposalsProjection::NAME, rebuild(store, &mut proposals::ProposalsProjection::new(pool.clone())).await?),
-        (benchmarks::BenchmarksProjection::NAME, rebuild(store, &mut benchmarks::BenchmarksProjection::new(pool)).await?),
+        (benchmarks::BenchmarksProjection::NAME, rebuild(store, &mut benchmarks::BenchmarksProjection::new(pool.clone())).await?),
+        (assistant::AssistantThreadsProjection::NAME, rebuild(store, &mut assistant::AssistantThreadsProjection::new(pool)).await?),
     ])
 }

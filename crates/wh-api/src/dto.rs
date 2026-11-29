@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 use wh_core::{
-    EventMeta, RecordedEvent, TaskId,
+    EventMeta, RecordedEvent, SessionId, TaskId,
     task::{TaskState, TaskStatus},
 };
 use wh_factory::Factory;
@@ -67,6 +67,16 @@ pub struct TaskStateDto {
     pub parent: Option<TaskId>,
     /// Gates and questions are decided by the autopilot agent.
     pub autopilot: bool,
+    /// Questions an agent asked that wait for an answer (`POST /tasks/:id/answer`).
+    pub pending_questions: Option<PendingQuestionsDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingQuestionsDto {
+    pub stage: String,
+    /// The asking session; pass it back when answering.
+    pub session: SessionId,
+    pub questions: Vec<wh_core::Question>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,6 +137,11 @@ impl From<&TaskState> for TaskStateDto {
             pr_rework_loops: s.pr_rework_loops,
             parent: s.parent,
             autopilot: s.autopilot,
+            pending_questions: s
+                .pending_questions
+                .as_ref()
+                .filter(|_| matches!(s.status, TaskStatus::AwaitingInput { .. }))
+                .map(|p| PendingQuestionsDto { stage: p.stage.clone(), session: p.session, questions: p.questions.clone() }),
             external_ref: s
                 .external_ref
                 .as_ref()
@@ -452,6 +467,16 @@ pub struct MoveBody {
 pub struct GateBody {
     pub approved: bool,
     pub comment: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnswerBody {
+    /// `answers[i]` answers question `i`.
+    pub answers: Vec<wh_core::Answer>,
+    /// The session whose questions these answer (from `pending_questions.session`), so
+    /// newer questions are never answered by mistake.
+    #[serde(default)]
+    pub session: Option<SessionId>,
 }
 
 #[derive(Debug, Deserialize)]

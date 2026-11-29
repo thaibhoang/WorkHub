@@ -108,7 +108,7 @@ agents:
 
 async fn append(store: &EventStore, task: TaskId, ev: TaskEvent) {
     let state = load(store, task).await;
-    let meta = EventMeta::new(task.0, Actor::Human { user: "tester".into() });
+    let meta = EventMeta::new(task.0, Actor::human("tester"));
     let expected = if state.version == 0 { ExpectedVersion::NoStream } else { ExpectedVersion::Exact(state.version) };
     store.append(&task.stream_id(), expected, vec![NewEvent::from_domain(&ev, meta).unwrap()]).await.unwrap();
 }
