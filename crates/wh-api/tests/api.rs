@@ -244,6 +244,73 @@ async fn conversation_is_grouped_by_stage(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn inbox_is_empty_when_nothing_waits(pool: PgPool) {
+    let (app, _) = app(&pool, None);
+    let (st, inbox) = call(&app, "GET", "/api/inbox", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inbox, json!({ "questions": [], "gates": [] }));
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
+async fn inbox_lists_waiting_questions_and_gates(pool: PgPool) {
+    let (app, store) = app(&pool, None);
+    let create = async |title: &str, benchmark: bool| {
+        let task = TaskId::new();
+        let mut created = json!({ "type": "TaskCreated", "task_id": task, "title": title, "source": "cli" });
+        if benchmark {
+            created["benchmark"] = json!({ "run": SessionId::new(), "suite": "smoke", "case": "one" });
+        }
+        task_ev(&store, task, serde_json::from_value(created).unwrap()).await;
+        task_ev(&store, task, stage_entered("impl")).await;
+        task
+    };
+    // The task query returns newest-created first. Both lists are created so that this
+    // is the wrong order: only sorting by waiting time gives oldest-waiting first.
+    let first = create("first", false).await;
+    let later = create("later", false).await;
+    let bench = create("bench", true).await;
+    let answered = create("answered", false).await;
+    let gated = create("gated", false).await;
+    let gated_later = create("gated later", false).await;
+    let yes = || TaskEvent::UserAnswered {
+        stage: "impl".into(),
+        answers: vec![Answer { option: None, text: Some("yes".into()) }],
+        user: "thai".into(),
+    };
+
+    let session = ask(&store, first, "impl", vec![question("Which?", &["A", "B"])]).await;
+    ask(&store, later, "impl", vec![question("Why?", &[])]).await;
+    ask(&store, bench, "impl", vec![question("Bench?", &[])]).await;
+    ask(&store, answered, "impl", vec![question("Done?", &[])]).await;
+    task_ev(&store, answered, yes()).await;
+    for task in [gated, gated_later] {
+        task_ev(&store, task, TaskEvent::GateRequested { gate: "review".into(), stage: "impl".into() }).await;
+    }
+    wh_metrics::catch_up_all(&store).await.unwrap();
+
+    let (st, inbox) = call(&app, "GET", "/api/inbox", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let q = inbox["questions"].as_array().unwrap();
+    let titles: Vec<_> = q.iter().map(|e| e["task"]["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["first", "later"]);
+    assert_eq!(q[0]["task"]["task_id"], first.0.to_string());
+    assert!(q[0]["task"]["waiting_since"].is_string());
+    assert_eq!(
+        q[0]["pending"],
+        json!({ "stage": "impl", "session": session, "questions": [{ "text": "Which?", "options": ["A", "B"] }] })
+    );
+    let gates = inbox["gates"].as_array().unwrap();
+    let ids: Vec<_> = gates.iter().map(|g| g["task_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [gated.0.to_string(), gated_later.0.to_string()]);
+
+    // Answered on the stream while the read model still says it waits.
+    task_ev(&store, first, yes()).await;
+    let (_, inbox) = call(&app, "GET", "/api/inbox", None).await;
+    assert_eq!(inbox["questions"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["questions"][0]["task"]["title"], "later");
+}
+
+#[sqlx::test(migrator = "wh_eventstore::MIGRATOR")]
 async fn create_list_and_show_task(pool: PgPool) {
     let (app, _) = app(&pool, Some(factory()));
     let (st, created) = call(&app, "POST", "/api/tasks", Some(json!({"title": "  Add SSE ", "body": "details"}))).await;

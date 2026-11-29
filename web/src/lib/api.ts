@@ -204,6 +204,19 @@ export interface Answer {
   text?: string | null
 }
 
+/** A task waiting for answers (`task.waiting_since` = when they were asked). */
+export interface InboxQuestion {
+  task: TaskSummary
+  pending: { stage: string; session: string; questions: Question[] }
+}
+
+/** Tasks waiting for a human, oldest-waiting first. */
+export interface Inbox {
+  questions: InboxQuestion[]
+  /** Tasks `awaiting_gate`. */
+  gates: TaskSummary[]
+}
+
 /** One round of questions and its answer (answer fields null if it never came). */
 export interface Turn {
   session: string
@@ -618,6 +631,7 @@ export const api = {
   // The Runs page pages through the list itself; the server returns at most 1000.
   tasks: (status?: string) => request<TaskSummary[]>('GET', `/tasks?limit=1000${status ? `&status=${status}` : ''}`),
   task: (id: string) => request<TaskDetail>('GET', `/tasks/${id}`),
+  inbox: () => request<Inbox>('GET', '/inbox'),
   createTask: (b: { title: string; body?: string; pipeline?: boolean; parent?: string; start?: boolean; autopilot?: boolean }) =>
     request<{ task_id: string; factory: string | null }>('POST', '/tasks', b),
   decideGate: (id: string, approved: boolean, comment?: string) =>
